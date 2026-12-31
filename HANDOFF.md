@@ -4,7 +4,7 @@ Read this first if you continue the "no switching, no lag, fast skipping" work.
 
 **Goal (from the owner):** fast start, instant skipping, no pauses, on every server, on the computer, the TV and the phone.
 
-**State:** branch `fix/aac-main-switching`, based on `main` 87180d8. Pushing that branch is allowed. **Do not
+**State:** on `main` since 2027-01-01, not released: 2.8.1 is still the public version and lacks this work. **Do not
 publish a release or change `update.json` without the owner's yes:** that reaches every user.
 
 | App | State |
