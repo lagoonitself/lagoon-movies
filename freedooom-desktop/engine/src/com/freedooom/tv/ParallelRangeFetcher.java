@@ -207,6 +207,7 @@ final class ParallelRangeFetcher {
         boolean headDrained = false;
         long totalLen = -1L;
         String finalUrl = url;
+        long t0 = System.nanoTime(); // with the wait for the answer: small answers are already here when it is read
         try {
             headConn = helper.openRangeConnection(url, 0L, CHUNK_SIZE - 1L);
             int code = headConn.getResponseCode();
@@ -215,7 +216,6 @@ final class ParallelRangeFetcher {
                 return false;
             }
             totalLen = parseContentRangeTotal(headConn.getHeaderField("Content-Range"));
-            long t0 = System.nanoTime();
             byte[] buf = new byte[CHUNK_SIZE];
             int filled = 0;
             try (InputStream in = headConn.getInputStream()) {
@@ -543,6 +543,7 @@ final class ParallelRangeFetcher {
             ? Math.min(openOffset + CHUNK_SIZE - 1L, openOffset + requestedLength - 1L)
             : (openOffset + CHUNK_SIZE - 1L);
 
+        long requestedNs = System.nanoTime();
         HttpURLConnection conn = openRangeConnectionPatiently(originalUrl, openOffset, firstEnd);
         int code = conn.getResponseCode();
         resolvedUrl = conn.getURL().toString();
@@ -598,7 +599,7 @@ final class ParallelRangeFetcher {
                 activeWorkers = 1;
             }
             activeConns.add(conn);
-            WORKER_POOL.execute(() -> runChunk0OnOpenConn(slot0, conn));
+            WORKER_POOL.execute(() -> runChunk0OnOpenConn(slot0, conn, requestedNs));
 
             if (fanOutStarted) {
                 synchronized (windowLock) {
@@ -876,14 +877,13 @@ final class ParallelRangeFetcher {
         return passthroughMode;
     }
 
-    private void runChunk0OnOpenConn(ChunkSlot slot, HttpURLConnection conn) {
-        long t0 = System.nanoTime();
+    private void runChunk0OnOpenConn(ChunkSlot slot, HttpURLConnection conn, long requestedNs) {
         boolean drainedCleanly = false;
         boolean headCacheFill = (openOffset == 0L && totalResourceLength > CHUNK_SIZE);
         try (InputStream in = conn.getInputStream()) {
             streamIntoSlot(slot, in, headCacheFill);
             drainedCleanly = (slot.filled >= slot.expectedLen);
-            updateConnSpeed(slot.filled, System.nanoTime() - t0);
+            updateConnSpeed(slot.filled, System.nanoTime() - requestedNs);
             if (headCacheFill && slot.filled >= 4096) {
                 synchronized (slot) {
                     if (slot.data != null) saveHeadCache(originalUrl, resolvedUrl, totalResourceLength, slot.data, slot.filled);
@@ -979,16 +979,16 @@ final class ParallelRangeFetcher {
             int before = already;
             try {
                 String targetUrl = attempt == 0 ? resolvedUrl : originalUrl;
+                long askedNs = System.nanoTime();
                 conn = openRangeConnection(targetUrl, rangeStart, rangeEnd);
                 activeConns.add(conn);
                 int code = conn.getResponseCode();
                 if (code == 206) {
-                    long bodyT0 = System.nanoTime();
                     try (InputStream in = conn.getInputStream()) {
                         streamIntoSlot(slot, in, false);
                     }
                     int got = slot.filled - before;
-                    if (got > 0) updateConnSpeed(got, System.nanoTime() - bodyT0);
+                    if (got > 0) updateConnSpeed(got, System.nanoTime() - askedNs);
                     if (slot.filled >= slot.expectedLen || totalResourceLength <= 0) {
                         drainedCleanly = true;
                         return;

@@ -45,6 +45,8 @@ final class TurboFile implements Closeable {
         double comfortSec = 4;          // below this every connection fills the buffer
         double cruiseSec = 150, burstSec = 75;
         double windowSec = 600;
+        int keep = 3;                   // films held at once
+        boolean tlsOnly;                // Android: the app promises to use no unencrypted connections
         double behindSec = 30;          // also kept before the playhead, so going back is instant
     }
 
@@ -185,7 +187,8 @@ final class TurboFile implements Closeable {
         void abort() {
             aborted = true;
             Wire w = wire;
-            if (w != null) w.close();
+            // Saying goodbye over TLS can block, and Android does not allow it on the main thread, where a skip starts.
+            if (w != null) CLOSER.execute(w::close);
         }
 
         /** Bytes a second since the first byte, or 0 while still waiting for it. */
@@ -247,6 +250,7 @@ final class TurboFile implements Closeable {
                         throw new IOException("Nothing arrived for 25 s");
                     }
                     awaitLocked(200L);
+                    if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException(); // ExoPlayer cancels so
                     dropFrozenLocked(System.nanoTime());
                 }
                 } finally {
@@ -293,6 +297,11 @@ final class TurboFile implements Closeable {
     // ------------------------------------------------------------------------------------------------ state
 
     private static final AtomicInteger THREADS = new AtomicInteger(1);
+    private static final java.util.concurrent.ExecutorService CLOSER = java.util.concurrent.Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "lagoon-turbo-close");
+        t.setDaemon(true);
+        return t;
+    });
 
     final String key;
     private final Tuning tuning;
@@ -1351,7 +1360,7 @@ final class TurboFile implements Closeable {
                 if (location == null || location.isEmpty()) throw new IOException("Redirect without a target");
                 url = new URL(url, location);
                 String scheme = url.getProtocol();
-                if (!"https".equals(scheme) && !"http".equals(scheme)) throw new IOException("Blocked redirect");
+                if (!"https".equals(scheme) && (tuning.tlsOnly || !"http".equals(scheme))) throw new IOException("Blocked redirect");
                 continue;
             }
             if (wire.status == 206) {

@@ -9,37 +9,55 @@ publish a release or change `update.json` without the owner's yes:** that reache
 
 | App | State |
 |---|---|
-| TV | Earlier fixes installed on the owner's Sony TV. Does not have the new engine. |
-| Phone | Same earlier fixes in the code, tests and build pass. Never tried on a real phone. No new engine. |
-| Computer | New engine built and installed on the owner's laptop. Benchmarked and faster. |
+| TV | New engine in. Installed on the owner's Sony TV and measured there. |
+| Phone | Same engine and player code as the TV. Tests and build pass. **Never tried on a real phone.** |
+| Computer | New engine, installed on the owner's laptop. |
 
 ## Next steps, in order
 
-1. TV: bring the engine over, see "Porting to the TV". Then the phone.
-2. Computer: `ParallelRangeFetcher.java` still has the old speed-measurement bug (fallback path only).
-3. Computer: the app sometimes starts with an empty provider list. `get('/sites')` fails once at start and is not repeated.
-   `tests/smoke.cjs` then stops at `providers.length > 0`. The old version did this too.
+1. Phone: play and skip on a real phone, on Wi-Fi and on mobile data.
+2. Before a release: the TV and phone builds include Jellyfin's FFmpeg decoder, which is GPL-3.0. The owner is fine with GPL.
+   Add a GPL-3.0 `LICENSE` file; the repo has none. Then ask the owner for the go-ahead.
+3. TV and phone: HLS and DASH films still load the old way. `SegmentCache.java` exists only on the computer.
 4. Mac and Windows: the code is portable Java and Lua, but nobody has run the new engine there.
+
+## Results on the TV
+
+Sony TV with 2 GB of memory, a 4K film of 11.9 GB, Wi-Fi, the same remote presses, old and new version in turn on the same
+evening. The server was slow and refused some connections.
+
+| | Old | New |
+|---|---|---|
+| Start | 19.0 s and 5.9 s | 5.8 s and 4.8 s |
+| Skip, average | 5.2 s (9 skips) | 1.8 s (8 skips) |
+| Slowest skip | 8.9 s | 2.5 s |
+| Changed stream by itself | once | never |
+
+Other runs of the new version that evening, without an old run next to them: starts of 4.0 to 8.8 s, skips of 1.5 to 2.3 s on
+average, the slowest 4.3 s. Then 520 s of film in 520 s: no pause. Memory 200 to 250 MB, as before. Always compare in turn: the
+server changes more from hour to hour than the versions differ.
 
 ## Results on the computer
 
-`tests/bench/bench.py`, three to five runs each, real mpv, simulated internet. Seconds of film lost per skip: the wait and every
+`tests/bench/bench.py`, three runs each, real mpv, simulated internet. Seconds of film lost per skip: the wait and every
 pause in the six seconds after it.
 
-| Condition | Old | New | New, pointed at first |
-|---|---|---|---|
-| Slow line, 6 Mbps | 4.4 | 2.0 | 1.8 |
-| Home line, 20 Mbps | 2.8 | 1.2 | 1.0 |
-| Fast line, server nearby | 0.28 | 0.36 | 0.12 |
-| Far server, 270 ms, 8 Mbps per connection | 2.2 | 0.6 | 0.4 |
-| Packet loss | 1.0 | 0.5 | 0.2 |
-| Connections that freeze | 5.3 | 0.6 | 0.3 |
-| Server allows 4 connections | 1.7 | 0.9 | 0.7 |
-| MP4 | 1.1 | 0.5 | 0.6 |
-| HLS, slow line | 3.1 | 2.2 | 3.0 |
-| HLS, server limits each connection | 4.0 | 1.3 | 0.75 |
+| Condition | Old | New | New, pointed at first | Start, old | Start, new |
+|---|---|---|---|---|---|
+| Slow line, 6 Mbps | 4.2 | 2.1 | 2.0 | 4.5 | 2.8 |
+| Home line, 20 Mbps | 2.9 | 1.4 | 1.0 | 3.2 | 2.0 |
+| Fast line, server nearby | 0.30 | 0.34 | 0.25 | 0.8 | 0.7 |
+| Far server, 270 ms, 8 Mbps per connection | 2.8 | 0.8 | 0.33 | 5.3 | 3.4 |
+| Packet loss | 0.9 | 0.4 | 0.17 | 2.7 | 2.2 |
+| Connections that freeze | 5.3 | 0.6 | 0.25 | 8.9 | 2.1 |
+| Server allows 4 connections | 1.9 | 1.3 | 1.3 | 1.9 | 2.5 |
+| MP4 | 1.1 | 0.6 | 0.7 | 3.2 | 2.4 |
+| HLS, slow line | 3.2 | 2.2 | 2.2 | 2.4 | 2.1 |
+| HLS, server limits each connection | 4.0 | 1.2 | 0.9 | 5.8 | 4.5 |
+| **Average** | **2.6** | **1.1** | **0.9** | **3.9** | **2.5** |
 
-Only cold skips on a fast line to a nearby server are not better.
+Not better: cold skips on a fast line to a nearby server, and the start on a server that allows only 4 connections. Single runs vary
+by about half a second, so compare averages.
 
 ## How the new engine works (`freedooom-desktop/engine/src/com/freedooom/tv/`)
 
@@ -71,16 +89,20 @@ Only cold skips on a fast line to a nearby server are not better.
 - **AAC Main audio** (`mp4a.40.1`) crashes the TV's decoder, which caused the constant switching. Those tracks also sound muffled
   because they have nothing above 8 kHz, so they rank last and the Dolby copy is preferred.
 
-## Porting to the TV
+- **Android: closing a TLS socket on the main thread throws `NetworkOnMainThreadException`.** Skips start there, so `TurboFile`
+  closes connections on its own `CLOSER` threads.
+- **A test right after a skip is unfair.** A slow line still delivers what was cancelled, so one connection looks slower than it
+  is. `SegmentCache` then chose several connections for the rest of the film. It now compares with `bestAlone`.
+- **Time a small answer from the request, not from the first read.** By then all of it has arrived and the speed looks huge.
 
-The TV uses ExoPlayer, not mpv, and has 2 GB of memory, so this is a port and not a copy.
+## The engine on the TV and the phone
 
-- Replace `ParallelRangeDataSource` with a `DataSource` that reads from `TurboFile`. Use `MemoryStore` with 40 to 60 blocks: the app's heap
-  is 174 MB and constant writing wears the TV's storage.
-- Start with 8 + 6 connections, window 30 to 60 s. The behind-the-playhead part switches itself off with little memory.
-- `Wire` uses raw sockets: only https, because of the app's cleartext rule. Android sources must stay Java 11.
-- Call `jumpTime` when a skip starts and `hintTime` while the remote moves along the timeline. Use
-  `SeekParameters.PREVIOUS_SYNC` for long skips.
+- `TurboFile`, `TurboCache`, `Wire`, `SeekIndex` and `ArchiveMirrors` are the same files in all three apps. Edit the computer's copy,
+  then copy it to `freedooom/src` and `freedooom-mobile/src`. They must stay Java 11.
+- `Films.java` sizes it for the device: memory only, 36 blocks of 1 MB when the app's heap is below 384 MB, otherwise 72. Only https.
+- `ParallelRangeDataSource.openFilm` reads from the engine, and the older path takes over when a server does not support it.
+- `NativePlayer.jump` announces a skip and picks the keyframe. `PlayerControls` sends `hint:SECONDS` when the aimed time has
+  not changed for 150 ms. Playback starts with 0.5 s in the buffer, or 2 s after it ran dry.
 - Private details (the owner's TV, paths) are in `HANDOFF.private.md`, which git ignores.
 
 ## Build and test
@@ -94,8 +116,8 @@ Commands are in `AGENTS.md`. In addition:
     java -ea -cp /tmp/fd-turbo:build/freedooom-engine.jar com.freedooom.tv.TurboChecks
     LAGOON_NO_ACTIVITY=1 node_modules/.bin/electron tests/smoke.cjs --live
 
-Passing on 2026-12-31: TurboChecks, ProxyChecks, desktop-unit, smoke, smoke --live, and the TV and phone suites (before the
-computer work; their code has not changed since).
+Passing on 2027-01-01: TurboChecks, ProxyChecks, desktop-unit, smoke, smoke --live, and the TV and phone suites, which now
+include TurboChecks. `smoke --live` depends on the film sites: when one is down it fails with the old version too.
 
 Benchmark (Linux, no admin rights needed): `python3 tests/bench/bench.py WORK_DIR all 3`. `WORK_DIR` needs `films/` (named in
 `COND`), `old/` and `new/` (each with the compiled engine and `Host.java`; `HostLog.java` for the new one) and `server/`

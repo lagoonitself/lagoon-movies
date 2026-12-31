@@ -22,7 +22,6 @@ final class TurboCache {
     }
 
     private static volatile Logger logger = m -> {};
-    private static final int KEEP = 3;
 
     private final File dir; // null: memory only
     private final long budgetBytes;
@@ -73,7 +72,7 @@ final class TurboCache {
 
     /** The open film for this address, or null when its server cannot do ranges. */
     TurboFile get(String url, Map<String, String> headers) throws IOException {
-        if (!supports(url)) return null;
+        if (!supports(url) || (tuning.tlsOnly && !url.toLowerCase(Locale.ROOT).startsWith("https://"))) return null;
         Entry e;
         boolean mine = false;
         synchronized (entries) {
@@ -140,6 +139,18 @@ final class TurboCache {
         }
     }
 
+    /** Frees one film's memory. */
+    void drop(String url) {
+        TurboFile file;
+        synchronized (entries) {
+            Entry e = entries.get(url);
+            if (e == null || e.file == null) return;
+            entries.remove(url);
+            file = e.file;
+        }
+        file.close();
+    }
+
     /** Opens a film before it is played: start, seek table and the spot where playback will begin. */
     void prepare(String url, Map<String, String> headers, double resumeSec) {
         background.execute(() -> {
@@ -168,7 +179,7 @@ final class TurboCache {
         if (dir != null) {
             // Never take more than a fifth of what is free.
             long room = Math.min(budgetBytes, dir.getUsableSpace() / 5);
-            int slots = (int) Math.min(8192, room / KEEP / TurboFile.SLAB);
+            int slots = (int) Math.min(8192, room / tuning.keep / TurboFile.SLAB);
             if (slots >= 128) {
                 return new TurboFile.DiskStore(File.createTempFile("film", ".turbo", dir), slots);
             }
@@ -184,7 +195,7 @@ final class TurboCache {
                 if (e.getValue().file != null && !e.getKey().equals(keep)) open.add(e);
             }
             open.sort((a, b) -> Long.compare(b.getValue().file.usedAtMs, a.getValue().file.usedAtMs));
-            for (int i = KEEP - 1; i < open.size(); i++) {
+            for (int i = tuning.keep - 1; i < open.size(); i++) {
                 old.add(open.get(i).getValue().file);
                 entries.remove(open.get(i).getKey());
             }

@@ -141,6 +141,8 @@ final class SegmentCache {
                     if (done || error != null || parts == null) return;
                     double together = (arrived() - before) / 0.5;
                     if (!fair && together > alone * 1.4) return;
+                    // Just after a skip the line still delivers what was cancelled, and one connection looks slower than it is.
+                    if (together > alone * 1.4 && together <= owner.bestAlone * 1.4) return;
                     owner.splitting = together > alone * 1.4 ? YES : NO;
                     if (owner.splitting == NO && size < border()) {
                         for (Part p : parts) if (p.conn != null) disconnectLater(p.conn);
@@ -297,7 +299,16 @@ final class SegmentCache {
                     }
                     byte[] b = new byte[64 * 1024];
                     try (InputStream in = c.getInputStream()) {
-                        for (int n; size < border() && (n = in.read(b)) >= 0;) if (n > 0) append(b, n);
+                        long since = System.nanoTime();
+                        int sinceSize = size;
+                        for (int n; size < border() && (n = in.read(b)) >= 0;) {
+                            if (n > 0) append(b, n);
+                            long ns = System.nanoTime() - since;
+                            if (ns < 400_000_000L) continue;
+                            if (border() == Integer.MAX_VALUE) owner.bestAlone = Math.max(owner.bestAlone, (size - sinceSize) * 1e9 / ns);
+                            since += ns;
+                            sinceSize = size;
+                        }
                     }
                     boolean split = border() != Integer.MAX_VALUE;
                     if (split) {
@@ -356,6 +367,7 @@ final class SegmentCache {
     private int position;         // and where in it
     private static final int UNKNOWN = 0, YES = 1, NO = 2;
     private volatile int splitting = UNKNOWN; // whether several connections bring one segment sooner
+    private volatile double bestAlone; // bytes per second one connection has reached
     private int jumpingTo = -1;   // segment the player was just sent to
     private String pointedAt;     // segment loaded only because the viewer pointed there
     private boolean closed;

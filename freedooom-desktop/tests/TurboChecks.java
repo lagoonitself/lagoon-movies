@@ -239,17 +239,18 @@ public final class TurboChecks {
             Thread.sleep(1500);
             long t = System.nanoTime();
             check(f, 2_000_000_000L, 1_000_000, 0);
-            long ms = (System.nanoTime() - t) / 1_000_000;
-            assert ms < 60 : "A hinted skip took " + ms + " ms";
+            long ms = (System.nanoTime() - t) / 1_000_000; // one trip to this server takes 300
+            assert ms < 250 : "A hinted skip took " + ms + " ms";
             c.close();
         }
     }
+
+    interface Check { void run() throws Exception; }
 
     public static void main(String[] args) throws Exception {
         File dir = Files.createTempDirectory("turbo-checks").toFile();
         ExecutorService pool = Executors.newCachedThreadPool();
         List<Future<?>> all = new ArrayList<>();
-        interface Check { void run() throws Exception; }
         Map<String, Check> checks = new java.util.LinkedHashMap<>();
         int[] n = {0};
         checks.put("straight through", () -> straightThrough(sub(dir, "1")));

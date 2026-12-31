@@ -75,6 +75,7 @@ public final class DesktopMain {
         server.createContext("/cmd", ex -> guarded(ex, () -> handleCommand(ex, controller)));
         server.createContext("/p/", proxy::handleProgressive);
         server.createContext("/h/", proxy::handleHls);
+        controller.startInit(); // before the first request, or the app starts with no providers and the default language
         server.start();
         port = server.getAddress().getPort();
 
@@ -90,7 +91,6 @@ public final class DesktopMain {
         ready.put("token", token);
         emit(ready);
         log("Engine ready on 127.0.0.1:" + port + " (v9 2.0-4k-turbo engine)");
-        controller.startInit();
 
         // Exit when the shell goes away (stdin closes).
         Thread watchdog = new Thread(() -> {
