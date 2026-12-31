@@ -181,6 +181,14 @@ npm start
 
 ---
 
+## License
+
+Lagoon Movies is free software under the [GNU General Public License v3.0 or later](LICENSE).
+
+The Android apps include [Jellyfin's build of the FFmpeg audio decoders for Media3](https://github.com/jellyfin/jellyfin-androidx-media) (GPL-3.0). Fonts, icons and the programs that come with the desktop app keep their own licenses, see [`freedooom-desktop/build-res/licenses`](freedooom-desktop/build-res/licenses).
+
+---
+
 <p align="center">
   <sub>
     <b>(╯°□°)╯︵ ┻━┻  "my first software btw — works on my TV, ship it"</b><br/>

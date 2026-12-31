@@ -1352,6 +1352,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
 
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        onVideoSizeChanged(engine.getVideoSize());
+        // Later: a size set during this layout pass is ignored, and the film stayed small after picture-in-picture.
+        post(() -> onVideoSizeChanged(engine.getVideoSize()));
     }
 }

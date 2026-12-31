@@ -10,14 +10,14 @@ publish a release or change `update.json` without the owner's yes:** that reache
 | App | State |
 |---|---|
 | TV | New engine in. Installed on the owner's Sony TV and measured there. |
-| Phone | Same engine and player code as the TV. Tests and build pass. **Never tried on a real phone.** |
+| Phone | Same engine and player code as the TV. Measured on a phone emulator. **Never tried on a real phone.** |
 | Computer | New engine, installed on the owner's laptop. |
 
 ## Next steps, in order
 
-1. Phone: play and skip on a real phone, on Wi-Fi and on mobile data.
-2. Before a release: the TV and phone builds include Jellyfin's FFmpeg decoder, which is GPL-3.0. The owner is fine with GPL.
-   Add a GPL-3.0 `LICENSE` file; the repo has none. Then ask the owner for the go-ahead.
+1. Ask the owner for the go-ahead before a release.
+2. Phone: nobody has used the new version on a real phone. The owner has none. The emulator cannot show H.265 decoding, battery use or
+   mobile data.
 3. TV and phone: HLS and DASH films still load the old way. `SegmentCache.java` exists only on the computer.
 4. Mac and Windows: the code is portable Java and Lua, but nobody has run the new engine there.
 
@@ -36,6 +36,21 @@ evening. The server was slow and refused some connections.
 Other runs of the new version that evening, without an old run next to them: starts of 4.0 to 8.8 s, skips of 1.5 to 2.3 s on
 average, the slowest 4.3 s. Then 520 s of film in 520 s: no pause. Memory 200 to 250 MB, as before. Always compare in turn: the
 server changes more from hour to hour than the versions differ.
+
+## Results on the phone
+
+Pixel 9 emulator with Android 16, a real 1080p film from two film servers, the same touches, old and new version in turn.
+
+| | Old | New |
+|---|---|---|
+| Skip along the timeline, average of 10 | 2.1 s | 0.85 s |
+| Slowest | 4.0 s | 1.4 s |
+| 10 s back or forward | 1.4 s (2 skips) | 0.8 s (4 skips) |
+| Player opened to first picture, same servers | 2.7 s (6 starts) | 1.7 s (6 starts) |
+| No picture within 25 s | 2 of 9 starts | 0 of 9 |
+
+Searching for a stream takes 1.5 to 15 s before that and is the same in both versions. 76 s of film played in 76 s. Memory 240 to
+270 MB instead of 170 to 200 MB. The emulator's H.265 decoder fails on some films; the app then switches to another stream.
 
 ## Results on the computer
 
