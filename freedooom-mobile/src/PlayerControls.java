@@ -572,6 +572,7 @@ final class PlayerControls extends FrameLayout {
         private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int position, duration, target = -1;
         boolean dragging;
+        private final Runnable aim = () -> { if (target >= 0) send.accept("hint:" + target); };
 
         Timeline(android.content.Context c) {
             super(c);
@@ -603,6 +604,8 @@ final class PlayerControls extends FrameLayout {
                     // fall through
                 case MotionEvent.ACTION_MOVE:
                     target = at(e.getX());
+                    removeCallbacks(aim);
+                    postDelayed(aim, 150L);
                     elapsed.setText(time(target));
                     scrubLabel.setText(time(target) + "  /  " + time(duration));
                     scrubLabel.setVisibility(VISIBLE);

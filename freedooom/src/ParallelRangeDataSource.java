@@ -47,6 +47,8 @@ final class ParallelRangeDataSource extends BaseDataSource {
     private final SpeedObserver observer;
 
     private ParallelRangeFetcher fetcher;
+    private TurboFile film;
+    private TurboFile.Reader reader;
     private boolean usingFallback;
     /** transferStarted() ran, so close() owes exactly one transferEnded(). */
     private boolean transferOpen;
@@ -85,6 +87,8 @@ final class ParallelRangeDataSource extends BaseDataSource {
             mergedHeaders.putAll(dataSpec.httpRequestHeaders);
         }
         openHeaders = mergedHeaders;
+        long fromFilm = openFilm(url, mergedHeaders, dataSpec, reqLen);
+        if (fromFilm >= 0L) return fromFilm;
         position = dataSpec.position;
         remaining = reqLen;
         fetcher = new ParallelRangeFetcher(url, mergedHeaders, dataSpec.position, reqLen, maxWorkers);
@@ -107,7 +111,44 @@ final class ParallelRangeDataSource extends BaseDataSource {
         return len < 0L ? C.LENGTH_UNSET : len;
     }
 
+    /** Reads through the shared film store. -1 when this server cannot do that; the older path then takes over. */
+    private long openFilm(String url, Map<String, String> headers, DataSpec dataSpec, long reqLen) throws IOException {
+        TurboFile f;
+        try {
+            f = Films.get().get(url, headers);
+        } catch (IOException e) {
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
+            Log.w("Freedooom", "Film store open failed (" + StreamBackend.safeHost(url) + "): " + e);
+            return -1L;
+        }
+        if (f == null || dataSpec.position > f.length()) return -1L;
+        film = f;
+        reader = f.reader(dataSpec.position);
+        position = dataSpec.position;
+        remaining = f.length() - position;
+        if (reqLen >= 0L) remaining = Math.min(remaining, reqLen);
+        transferStarted(dataSpec);
+        transferOpen = true;
+        lastReportNs = System.nanoTime();
+        return remaining;
+    }
+
     @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+        if (reader != null) {
+            if (remaining <= 0L) return C.RESULT_END_OF_INPUT;
+            int n = reader.read(buffer, offset, (int) Math.min(length, remaining));
+            if (n < 0) return C.RESULT_END_OF_INPUT;
+            position += n;
+            remaining -= n;
+            bytesTransferred(n);
+            long now = System.nanoTime();
+            if (observer != null && now - lastReportNs >= 1_500_000_000L) {
+                lastReportNs = now;
+                double mbps = film.throughputMbps();
+                if (mbps > 0) observer.onSample(mbps, film.activeConnections(), true);
+            }
+            return n;
+        }
         if (usingFallback) {
             long t0 = System.nanoTime();
             int n = fallback.read(buffer, offset, length);
@@ -172,6 +213,10 @@ final class ParallelRangeDataSource extends BaseDataSource {
             fallback.close();
             return;
         }
+        TurboFile.Reader reading = reader;
+        reader = null;
+        film = null;
+        if (reading != null) reading.close();
         ParallelRangeFetcher current = fetcher;
         fetcher = null;
         try {

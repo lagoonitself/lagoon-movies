@@ -6,6 +6,7 @@ javac --release 11 -d build/checks \
   src/MiniJson.java \
   src/ActivityLog.java \
   src/ParallelRangeFetcher.java \
+  src/{TurboFile,TurboCache,Wire,SeekIndex,ArchiveMirrors}.java \
   src/StreamSniffer.java \
   src/PlaybackRecovery.java \
   src/MediaIdentity.java \
@@ -15,8 +16,9 @@ javac --release 11 -d build/checks \
   src/MovieSources.java \
   src/RecommendationEngine.java \
   src/CatalogRecommender.java \
-  tests/{ActivityChecks,PlaybackWatch,Checks,LiveSources,Providers,RankingChecks,ProviderAudit,StrictPlayback}.java
+  tests/{ActivityChecks,PlaybackWatch,Checks,TurboChecks,LiveSources,Providers,RankingChecks,ProviderAudit,StrictPlayback}.java
 java -ea -cp build/checks com.freedooom.tv.Checks
+java -ea -cp build/checks com.freedooom.tv.TurboChecks
 java -ea -cp build/checks com.freedooom.tv.ActivityChecks
 java -ea -cp build/checks com.freedooom.tv.RankingChecks
 "${PYTHON:-python3}" tests/providers.py

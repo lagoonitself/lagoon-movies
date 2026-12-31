@@ -34,6 +34,7 @@ final class PlayerControls extends FrameLayout {
     private JSONObject state=new JSONObject();
     private Dialog dialog;
     private int tab=-1, target=-1;
+    private final Runnable aim=this::aim;
     private boolean introduced;
     private final Runnable hide=this::hidePanel;
     private long lastStep;
@@ -211,6 +212,9 @@ final class PlayerControls extends FrameLayout {
             !state.optBoolean("seekable",true)?"Seeking unavailable on this stream  ·  OK to play or pause  ·  Down for Streams":
             "Left / Right to scrub  ·  OK to play or pause  ·  Down for settings");
     }
+    /** The engine loads this moment while the viewer is still choosing. */
+    private void aim(){ if(target>=0)send.accept("hint:"+target); }
+
     void ended(){target=tab=-1;showPanel();removeCallbacks(hide);}
     boolean key(KeyEvent e){
         int code=e.getKeyCode();
@@ -259,6 +263,8 @@ final class PlayerControls extends FrameLayout {
             lastStep=now;
             int step=e.getRepeatCount()>35?120:e.getRepeatCount()>9?30:10;
             target=Math.max(0,Math.min(duration-1,(target<0?state.optInt("time"):target)+dx*step));
+            removeCallbacks(aim);
+            postDelayed(aim,150L);
         }
         showPanel();
         return true;

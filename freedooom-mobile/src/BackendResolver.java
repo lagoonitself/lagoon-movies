@@ -29,6 +29,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * when no seekable, matching result has arrived.
  */
 final class BackendResolver {
+    /** Gets the best copy ready while the viewer is still on its page. */
+    interface Prewarmer {
+        void prewarm(StreamSniffer.StreamInfo top, MediaIdentity identity);
+    }
+
+    static volatile Prewarmer prewarmer;
+
     static final long WIDEN_DELAY_MS = 850L;
     static final long FAST_SETTLE_MS = 120L;
     static final long UPGRADE_4K_WAIT_MS = 650L;
@@ -767,7 +774,9 @@ final class BackendResolver {
                     StreamSniffer.StreamInfo top = ranked.streams.get(0);
                     if (top != null && top.seekable && ParallelRangeFetcher.shouldAccelerateUrl(top.url, -1L)
                             && !ParallelRangeFetcher.isLoopbackHost(StreamBackend.safeHost(top.url))) {
-                        ParallelRangeFetcher.prewarm(top.url, top.headers);
+                        Prewarmer warm = prewarmer;
+                        if (warm != null) warm.prewarm(top, identity);
+                        else ParallelRangeFetcher.prewarm(top.url, top.headers);
                     }
                 }
             }

@@ -154,6 +154,8 @@ public class MainActivity extends Activity {
         StreamSniffer.setAllow720p("1".equals(progress.getString("allow720p", "0")));
         providerHealth.loadRemembered(progress.getString("rememberedBackends", ""));
         providerHealth.loadManualAudio(progress.getString("manualAudioOverrides", ""));
+        Films.init(this);
+        BackendResolver.prewarmer = (top, identity) -> Films.get().prepare(top.url, top.headers, 0);
         ParallelRangeFetcher.loadHostSpeeds(progress.getString("hostConnMbps", ""));
         // A language only counts as available when this device can decode one of its tracks.
         StreamSniffer.setAudioDecoderSupport(DeviceAudioDecoders::canDecode);

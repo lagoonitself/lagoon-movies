@@ -40,6 +40,7 @@ import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.SeekParameters;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.audio.AudioCapabilities;
 import androidx.media3.exoplayer.audio.AudioSink;
@@ -114,6 +115,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
     private long totalDroppedFrames = 0L;
     private String videoDecoderName = "";
     private String audioDecoderName = "";
+    private final String streamUrl;
     private volatile double lastParallelMbps = 0.0;
     private volatile int lastParallelWorkers = 0;
     private WifiManager.WifiLock wifiLock;
@@ -150,6 +152,8 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
             refresh();
             long pos = engine.getCurrentPosition();
             long dur = engine.getDuration();
+            TurboFile film = dur > 0 ? film() : null;
+            if (film != null) film.setDuration(dur / 1000.0);
             if (hasRenderedFirstFrame() && !healthyConfirmed && engine.isPlaying() && firstFramePositionMs >= 0L) {
                 long delta = lastHealthyTickPosMs >= 0L ? (pos - lastHealthyTickPosMs) : 0L;
                 lastHealthyTickPosMs = pos;
@@ -318,6 +322,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
         loading.setContentDescription("Loading " + movie.optString("name"));
         addView(loading, new LayoutParams(-2, -2, Gravity.CENTER));
 
+        streamUrl = movie.optString("stream");
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(7000)
@@ -339,7 +344,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
 
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
             .setAllocator(new DefaultAllocator(true, 64 * 1024))
-            .setBufferDurationsMs(bufferMs, bufferMs, 900, 5000)
+            .setBufferDurationsMs(bufferMs, bufferMs, 500, 2000)
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(1500, false)
@@ -446,6 +451,9 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
                     .build());
             }
             if (!configs.isEmpty()) itemBuilder.setSubtitleConfigurations(configs);
+        }
+        if (streamSeekable && !movie.optBoolean("hls", false) && !movie.optBoolean("dash", false)) {
+            Films.get().prepare(movie.optString("stream"), headers, resume / 1000.0);
         }
         engine.setMediaItem(itemBuilder.build(), streamSeekable ? resume : 0L);
         if (initialNotice != null && !initialNotice.isEmpty()) {
@@ -641,6 +649,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
         releaseWifiLock();
         engine.removeListener(this);
         engine.release();
+        Films.get().drop(streamUrl);
     }
 
     private static long detectTotalRamMb(Context ctx) {
@@ -1148,7 +1157,26 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
         } else onTracksChanged(engine.getCurrentTracks());
     }
 
+    private TurboFile film() {
+        return Films.get().peek(streamUrl);
+    }
+
+    /** Tells the engine about a jump at once: the player's own request for the data comes later. */
+    private void jump(long seconds, boolean exact) {
+        TurboFile film = film();
+        // At a keyframe the picture is there at once; exactly there needs everything since the keyframe before it.
+        boolean here = film != null && film.ready(seconds);
+        engine.setSeekParameters(exact && (here || film == null) ? SeekParameters.EXACT
+            : exact ? SeekParameters.CLOSEST_SYNC : SeekParameters.PREVIOUS_SYNC);
+        if (film != null) film.jumpTime(seconds);
+    }
+
     void control(String command) {
+        if (command.startsWith("hint:")) { // the viewer is aiming at this moment: load it before they press OK
+            TurboFile film = film();
+            if (film != null) film.hintTime(Integer.parseInt(command.substring(5)));
+            return;
+        }
         userAdjustedPlayback = true;
         String[] parts = command.split(":", 2);
         int index = parts.length == 2 ? Integer.parseInt(parts[1]) : 0;
@@ -1174,6 +1202,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
                 seekStartedElapsedMs = SystemClock.uptimeMillis();
                 seekInProgress = true;
                 Log.i(TAG, "Seek requested: from=" + seekFromSec + "s to=" + seekTargetSec + "s");
+                jump(seekTargetSec, false);
                 engine.seekTo(index * 1000L);
                 break;
             case "forward":
@@ -1185,6 +1214,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
                 seekTargetSec = seekFromSec + 10L;
                 seekStartedElapsedMs = SystemClock.uptimeMillis();
                 seekInProgress = true;
+                jump(seekTargetSec, true);
                 engine.seekForward();
                 break;
             case "rewind":
@@ -1196,6 +1226,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
                 seekTargetSec = Math.max(0L, seekFromSec - 10L);
                 seekStartedElapsedMs = SystemClock.uptimeMillis();
                 seekInProgress = true;
+                jump(seekTargetSec, true);
                 engine.seekBack();
                 break;
             case "audio":
