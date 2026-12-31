@@ -43,6 +43,11 @@ final class ParallelRangeFetcher {
     private static final int READ_TIMEOUT_MS = 12000;
     private static final int MAX_CHUNK_RETRIES = 2;
     private static final double FAST_HOST_PASSTHROUGH_MBPS = 22.0;
+    /** A single connection slower than this cannot carry a 4K file, so it goes back to several. */
+    static final double SLOW_PASSTHROUGH_MBPS = 16.0;
+    private static final long RESCUE_STUCK_NS = 1_500_000_000L; // the chunk playback waits for stopped growing
+    private static final long RESCUE_SLOW_NS = 4_000_000_000L;  // or is only trickling in
+    private static final int MAX_RESCUES = 2;
 
     // Remembers measured single-connection Mbps per host so fast CDNs (e.g. 146 Mbps R2) stay on 1 continuous
     // zero-overhead HTTP 206 stream (sub-second 4K seeks!) while throttled hosts (2.8 Mbps R2) launch 14 workers immediately.
@@ -201,6 +206,7 @@ final class ParallelRangeFetcher {
         boolean headDrained = false;
         long totalLen = -1L;
         String finalUrl = url;
+        long t0 = System.nanoTime();
         try {
             headConn = helper.openRangeConnection(url, 0L, CHUNK_SIZE - 1L);
             int code = headConn.getResponseCode();
@@ -209,7 +215,6 @@ final class ParallelRangeFetcher {
                 return false;
             }
             totalLen = parseContentRangeTotal(headConn.getHeaderField("Content-Range"));
-            long t0 = System.nanoTime();
             byte[] buf = new byte[CHUNK_SIZE];
             int filled = 0;
             try (InputStream in = headConn.getInputStream()) {
@@ -297,6 +302,11 @@ final class ParallelRangeFetcher {
         int filled;
         boolean complete;
         IOException error;
+        // Head-of-line rescue: when this chunk last grew, and the connections racing to fill it.
+        final long startedNs = System.nanoTime();
+        long progressNs = startedNs;
+        int rescues;
+        final Set<HttpURLConnection> conns = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
         ChunkSlot(long chunkIndex, long startByte, int expectedLen) {
             this.chunkIndex = chunkIndex;
@@ -535,6 +545,7 @@ final class ParallelRangeFetcher {
             ? Math.min(openOffset + CHUNK_SIZE - 1L, openOffset + requestedLength - 1L)
             : (openOffset + CHUNK_SIZE - 1L);
 
+        long requestedNs = System.nanoTime();
         HttpURLConnection conn = openRangeConnectionPatiently(originalUrl, openOffset, firstEnd);
         int code = conn.getResponseCode();
         resolvedUrl = conn.getURL().toString();
@@ -590,7 +601,7 @@ final class ParallelRangeFetcher {
                 activeWorkers = 1;
             }
             activeConns.add(conn);
-            WORKER_POOL.execute(() -> runChunk0OnOpenConn(slot0, conn));
+            WORKER_POOL.execute(() -> runChunk0OnOpenConn(slot0, conn, requestedNs));
 
             if (fanOutStarted) {
                 synchronized (windowLock) {
@@ -637,9 +648,9 @@ final class ParallelRangeFetcher {
         passthroughConn = conn;
         passthroughIn = conn.getInputStream();
         long contentLen = conn.getContentLengthLong();
-        if (code == 206 && contentLen < 0L) {
-            long total = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
-            if (total > offset) contentLen = total - offset;
+        if (code == 206) {
+            totalResourceLength = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+            if (contentLen < 0L && totalResourceLength > offset) contentLen = totalResourceLength - offset;
         }
         if (code == 200 && offset > 0) {
             skipFully(passthroughIn, offset);
@@ -739,6 +750,7 @@ final class ParallelRangeFetcher {
         boolean finishedChunk = false;
         synchronized (slot) {
             while (!closed && slot.filled <= inChunkOffset && !slot.complete && slot.error == null) {
+                rescueIfStuckLocked(slot);
                 try {
                     slot.wait(250);
                 } catch (InterruptedException ie) {
@@ -868,20 +880,20 @@ final class ParallelRangeFetcher {
         return passthroughMode;
     }
 
-    private void runChunk0OnOpenConn(ChunkSlot slot, HttpURLConnection conn) {
-        long t0 = System.nanoTime();
+    private void runChunk0OnOpenConn(ChunkSlot slot, HttpURLConnection conn, long requestedNs) {
+        slot.conns.add(conn);
         boolean drainedCleanly = false;
         boolean headCacheFill = (openOffset == 0L && totalResourceLength > CHUNK_SIZE);
         try (InputStream in = conn.getInputStream()) {
-            streamIntoSlot(slot, in, headCacheFill);
-            drainedCleanly = (slot.filled >= slot.expectedLen);
-            updateConnSpeed(slot.filled, System.nanoTime() - t0);
+            int got = streamIntoSlot(slot, conn, in, 0, headCacheFill);
+            drainedCleanly = got >= slot.expectedLen;
+            updateConnSpeed(got, System.nanoTime() - requestedNs);
             if (headCacheFill && slot.filled >= 4096) {
                 synchronized (slot) {
                     if (slot.data != null) saveHeadCache(originalUrl, resolvedUrl, totalResourceLength, slot.data, slot.filled);
                 }
             }
-            if (!closed && !drainedCleanly && totalResourceLength > 0) {
+            if (!closed && slot.filled < slot.expectedLen && totalResourceLength > 0) {
                 retryChunk(slot);
             }
         } catch (IOException e) {
@@ -890,6 +902,7 @@ final class ParallelRangeFetcher {
             }
         } finally {
             activeConns.remove(conn);
+            slot.conns.remove(conn);
             if (!drainedCleanly) {
                 try { conn.disconnect(); } catch (Exception ignored) {}
             }
@@ -971,20 +984,21 @@ final class ParallelRangeFetcher {
             int before = already;
             try {
                 String targetUrl = attempt == 0 ? resolvedUrl : originalUrl;
+                // Time the whole request. A distant server answers after 300 ms and then delivers the chunk in one
+                // burst; timing only the burst read 18 Mbps as 459 and cut the workers when they were needed.
+                long requestedNs = System.nanoTime();
                 conn = openRangeConnection(targetUrl, rangeStart, rangeEnd);
                 activeConns.add(conn);
+                slot.conns.add(conn);
                 int code = conn.getResponseCode();
                 if (code == 206) {
-                    long bodyT0 = System.nanoTime();
+                    int got;
                     try (InputStream in = conn.getInputStream()) {
-                        streamIntoSlot(slot, in, false);
+                        got = streamIntoSlot(slot, conn, in, before, false);
                     }
-                    int got = slot.filled - before;
-                    if (got > 0) updateConnSpeed(got, System.nanoTime() - bodyT0);
-                    if (slot.filled >= slot.expectedLen || totalResourceLength <= 0) {
-                        drainedCleanly = true;
-                        return;
-                    }
+                    if (got > 0) updateConnSpeed(got, System.nanoTime() - requestedNs);
+                    drainedCleanly = before + got >= slot.expectedLen || totalResourceLength <= 0;
+                    if (slot.filled >= slot.expectedLen || totalResourceLength <= 0) return;
                     lastErr = new IOException("Truncated chunk " + slot.chunkIndex + " (" + slot.filled + "/" + slot.expectedLen + ")");
                 } else if (code == 416) {
                     drainedCleanly = true;
@@ -1010,6 +1024,7 @@ final class ParallelRangeFetcher {
             } finally {
                 if (conn != null) {
                     activeConns.remove(conn);
+                    slot.conns.remove(conn);
                     // Only disconnect on error/abort; leaving cleanly-drained HTTP 206 sockets open enables TLS Keep-Alive reuse!
                     if (!drainedCleanly) {
                         try { conn.disconnect(); } catch (Exception ignored) {}
@@ -1034,31 +1049,89 @@ final class ParallelRangeFetcher {
         }
     }
 
-    private void streamIntoSlot(ChunkSlot slot, InputStream in, boolean continueIfClosedForHeadCache) throws IOException {
+    /**
+     * Copies one response into the chunk and returns how many bytes this connection delivered. Two connections may
+     * fill the same chunk; each keeps its own position and only bytes past slot.filled are written.
+     */
+    private int streamIntoSlot(ChunkSlot slot, HttpURLConnection conn, InputStream in, int from,
+                               boolean continueIfClosedForHeadCache) throws IOException {
         byte[] tmp = new byte[32768];
+        int pos = from;
+        boolean finishedHere = false;
         while (!closed || continueIfClosedForHeadCache) {
-            int rem;
             synchronized (slot) {
-                if (slot.data == null) return;
-                rem = slot.expectedLen - slot.filled;
+                if (slot.data == null || slot.filled >= slot.expectedLen) break;
             }
-            if (rem <= 0) break;
-            int n = in.read(tmp, 0, Math.min(tmp.length, rem));
+            int n = in.read(tmp, 0, Math.min(tmp.length, slot.expectedLen - pos));
             if (n < 0) break;
             if (n == 0) continue;
             synchronized (slot) {
-                if (slot.data == null) return;
-                int copy = Math.min(n, slot.expectedLen - slot.filled);
-                System.arraycopy(tmp, 0, slot.data, slot.filled, copy);
-                slot.filled += copy;
-                slot.notifyAll();
+                if (slot.data == null) return pos - from;
+                int end = pos + n;
+                int fresh = end - slot.filled;
+                if (fresh > 0) {
+                    System.arraycopy(tmp, slot.filled - pos, slot.data, slot.filled, fresh);
+                    slot.filled = end;
+                    slot.progressNs = System.nanoTime();
+                    if (slot.filled >= slot.expectedLen) {
+                        slot.error = null;
+                        slot.complete = true;
+                        finishedHere = true;
+                    }
+                    slot.notifyAll();
+                }
+                pos = end;
             }
             if (!closed) recordAggregateBytes(n);
         }
+        if (finishedHere) {
+            // Free the connection that lost the race; otherwise it holds a worker until its read times out.
+            for (HttpURLConnection other : slot.conns) {
+                if (other != conn) {
+                    try { other.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        return pos - from;
+    }
+
+    /** Call with the slot locked, while playback waits for it: one frozen connection must not stop the film. */
+    private void rescueIfStuckLocked(ChunkSlot slot) {
+        if (closed || rateLimited || slot.rescues >= MAX_RESCUES || isConnectionCappedHost(resolvedUrl)) return;
+        long now = System.nanoTime();
+        boolean stuck = now - slot.progressNs >= RESCUE_STUCK_NS;
+        boolean trickling = slot.rescues == 0 && now - slot.startedNs >= RESCUE_SLOW_NS;
+        if (!stuck && !trickling) return;
+        slot.rescues++;
+        slot.progressNs = now; // gives the new connection its own time before the next one
+        WORKER_POOL.execute(() -> rescueChunk(slot));
+    }
+
+    /** Races a second connection for the rest of the chunk. Failures are left to the original worker. */
+    private void rescueChunk(ChunkSlot slot) {
+        int from;
         synchronized (slot) {
-            if (slot.filled >= slot.expectedLen) {
-                slot.complete = true;
-                slot.notifyAll();
+            if (closed || slot.data == null || slot.filled >= slot.expectedLen) return;
+            from = slot.filled;
+        }
+        HttpURLConnection conn = null;
+        boolean drainedCleanly = false;
+        try {
+            conn = openRangeConnection(resolvedUrl, slot.startByte + from, slot.startByte + slot.expectedLen - 1L);
+            activeConns.add(conn);
+            slot.conns.add(conn);
+            if (conn.getResponseCode() != 206) return;
+            try (InputStream in = conn.getInputStream()) {
+                drainedCleanly = from + streamIntoSlot(slot, conn, in, from, false) >= slot.expectedLen;
+            }
+        } catch (IOException ignored) {
+        } finally {
+            if (conn != null) {
+                activeConns.remove(conn);
+                slot.conns.remove(conn);
+                if (!drainedCleanly) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
             }
         }
     }
@@ -1090,6 +1163,19 @@ final class ParallelRangeFetcher {
     private long passthroughBusyNs;
     private long passthroughBusyBytes;
 
+    private int passthroughSlowSamples;
+
+    /** True once a single connection has proved too slow. The caller reopens here and gets several. */
+    boolean shouldGoParallel() {
+        if (!passthroughMode || memBytes != null || passthroughSlowSamples < 3) return false;
+        if (totalResourceLength < LARGE_4K_FILE_BYTES || bytesRemaining < 16L * CHUNK_SIZE) return false;
+        for (String url : new String[] { originalUrl, resolvedUrl }) {
+            String host = StreamBackend.safeHost(url).toLowerCase(java.util.Locale.ROOT);
+            if (!host.isEmpty()) HOST_CONN_MBPS.put(host, smoothedAggMbps);
+        }
+        return true;
+    }
+
     private void recordPassthroughBytes(int n, long readDurationNs) {
         passthroughBusyBytes += n;
         passthroughBusyNs += Math.max(1L, readDurationNs);
@@ -1097,6 +1183,7 @@ final class ParallelRangeFetcher {
             double mbps = (passthroughBusyBytes * 8.0) / (passthroughBusyNs / 1000.0);
             recordHostConnMbps(resolvedUrl, mbps);
             smoothedAggMbps = smoothedAggMbps <= 0.0 ? mbps : (smoothedAggMbps * 0.6 + mbps * 0.4);
+            passthroughSlowSamples = mbps < SLOW_PASSTHROUGH_MBPS ? passthroughSlowSamples + 1 : 0;
             passthroughBusyBytes = 0L;
             passthroughBusyNs = 0L;
         }

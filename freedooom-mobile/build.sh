@@ -62,6 +62,10 @@ work = Path(sys.argv[1])
 with zipfile.ZipFile(work / "unaligned.apk", "a", zipfile.ZIP_DEFLATED) as zf:
     for dex in (work / "dex").glob("classes*.dex"):
         zf.write(dex, dex.name)
+    with zipfile.ZipFile("build/deps/media3-ffmpeg-decoder.aar") as aar:
+        for name in aar.namelist():
+            if name.startswith("jni/") and name.endswith(".so"):
+                zf.writestr("lib/" + name[len("jni/"):], aar.read(name))
 PY
 
 "$BT/zipalign" -f -p 4 "$work/unaligned.apk" "$work/aligned.apk"

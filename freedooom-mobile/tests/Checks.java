@@ -4,6 +4,9 @@ import java.util.Arrays;
 
 public class Checks {
     public static void main(String[] args) throws Exception {
+        playbackRecovery();
+        muffledAudioRanksLast();
+        frozenConnectionIsRescued();
         PlaybackWatch watch = new PlaybackWatch();
         for (int i=0;i<29;i++) assert !watch.timedOut(-1,false,false,false);
         assert watch.timedOut(-1,false,false,false);
@@ -2240,6 +2243,91 @@ public class Checks {
             } catch (Exception e) {
                 throw new AssertionError("Background 4K progress check failed", e);
             }
+        }
+    }
+
+    static void playbackRecovery() {
+        assert PlaybackRecovery.isAacMain("mp4a.40.1");
+        assert !PlaybackRecovery.isAacMain("mp4a.40.2") && !PlaybackRecovery.isAacMain("mp4a.40.17");
+        assert !PlaybackRecovery.isAacMain(null);
+        long limit = PlaybackRecovery.sizeLimitAfterStall(11_900_000_000L);
+        assert PlaybackRecovery.tooHeavy(limit, 11_900_000_000L, true) : "same size would stall again";
+        assert !PlaybackRecovery.tooHeavy(limit, 4_900_000_000L, true) : "a much lighter 4K copy is fine";
+        assert PlaybackRecovery.tooHeavy(limit, 0L, true) && !PlaybackRecovery.tooHeavy(limit, 0L, false);
+        assert !PlaybackRecovery.tooHeavy(PlaybackRecovery.sizeLimitAfterStall(0L), 11_900_000_000L, true);
+    }
+
+    /** AAC Main copies of a film are only there for when nothing with full-range sound plays. */
+    static void muffledAudioRanksLast() {
+        byte[] track = mkvAudioTrack("tel", "A_AAC", 6);
+        byte[][] profiles = new byte[2][];
+        for (int i = 0; i < 2; i++) { // CodecPrivate 09 B0 = Main 5.1, 11 B0 = LC 5.1
+            byte[] t = concat(track, new byte[] { 0x63, (byte) 0xA2, (byte) 0x82, (byte) (i == 0 ? 0x09 : 0x11), (byte) 0xB0 });
+            t[1] = (byte) (0x80 | (t.length - 2));
+            byte[] mkv = buildMkvWithAudio(true, t);
+            profiles[i] = mkv;
+        }
+        StreamSniffer.MkvMeta main = StreamSniffer.parseMatroskaTracks(profiles[0], profiles[0].length);
+        StreamSniffer.MkvMeta lc = StreamSniffer.parseMatroskaTracks(profiles[1], profiles[1].length);
+        assert main.audioTracks.get("Telugu").muffled && main.audioTracks.get("Telugu").channels == 6;
+        assert !lc.audioTracks.get("Telugu").muffled;
+        assert StreamSniffer.AudioTrack.better(main.audioTracks.get("Telugu"), lc.audioTracks.get("Telugu"))
+            == lc.audioTracks.get("Telugu");
+    }
+
+    /**
+     * A server 300 ms away that delivers each chunk in one burst, with one connection that freezes. The wait has to
+     * count as time, and the frozen chunk has to arrive over another connection.
+     */
+    static void frozenConnectionIsRescued() throws Exception {
+        final byte[] body = new byte[9_000_000];
+        for (int i = 0; i < body.length; i++) body[i] = (byte) (i * 7 + (i >> 9));
+        var pool = java.util.concurrent.Executors.newCachedThreadPool();
+        var froze = new java.util.concurrent.atomic.AtomicBoolean();
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var srv = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        srv.setExecutor(pool);
+        srv.createContext("/far.mkv", ex -> {
+            String[] r = ex.getRequestHeaders().getFirst("Range").substring(6).split("-", 2);
+            int from = Integer.parseInt(r[0]);
+            int to = r[1].isEmpty() ? body.length - 1 : Math.min(body.length - 1, Integer.parseInt(r[1]));
+            try {
+                Thread.sleep(300L);
+                ex.getResponseHeaders().set("Content-Range", "bytes " + from + "-" + to + "/" + body.length);
+                ex.sendResponseHeaders(206, to - from + 1);
+                java.io.OutputStream os = ex.getResponseBody();
+                if (from > 3_000_000 && froze.compareAndSet(false, true)) {
+                    os.write(body, from, 50_000);
+                    os.flush();
+                    release.await();
+                    return;
+                }
+                os.write(body, from, to - from + 1);
+                os.close();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        srv.start();
+        try {
+            var f = new ParallelRangeFetcher("http://127.0.0.1:" + srv.getAddress().getPort() + "/far.mkv", null, 100L, -1L, 6);
+            long t0 = System.nanoTime();
+            f.open();
+            byte[] got = new byte[body.length - 100];
+            for (int at = 0; at < got.length;) {
+                int n = f.read(got, at, Math.min(65536, got.length - at));
+                assert n > 0 : "Lost the stream at " + at;
+                at += n;
+            }
+            double sec = (System.nanoTime() - t0) / 1e9;
+            assert froze.get() && sec < 8.0 : "A frozen connection held playback for " + sec + " s";
+            assert Arrays.equals(got, Arrays.copyOfRange(body, 100, body.length)) : "Racing connections must not corrupt a chunk";
+            assert f.activeWorkerCount() == 6 : "300 ms per chunk is not a fast host, got " + f.activeWorkerCount() + " workers";
+            f.close();
+        } finally {
+            release.countDown();
+            srv.stop(0);
+            pool.shutdownNow();
         }
     }
 }

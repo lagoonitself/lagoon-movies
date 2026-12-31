@@ -7,6 +7,7 @@ javac --release 11 -d build/checks \
   src/ActivityLog.java \
   src/ParallelRangeFetcher.java \
   src/StreamSniffer.java \
+  src/PlaybackRecovery.java \
   src/MediaIdentity.java \
   src/ProviderHealth.java \
   src/StreamBackend.java \

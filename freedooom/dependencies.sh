@@ -3,13 +3,14 @@ mkdir -p build/deps
 deps=(webkit pair collection-1.2.0 guava-33.3.1-android failureaccess-1.0.2 exifinterface-1.3.6)
 media=(common container datasource decoder extractor database exoplayer exoplayer-dash exoplayer-hls)
 deps+=("${media[@]/#/media3-}")
+deps+=(media3-ffmpeg-decoder)
 runtime=("${deps[@]/#/build/deps/}")
 runtime=("${runtime[@]/%/.jar}")
 (
   cd build/deps
   fetch() {
     local path="$1" name="$2" digest="$3" base=https://dl.google.com/dl/android/maven2
-    if [[ $path == com/* ]]; then base=https://repo.maven.apache.org/maven2; fi
+    if [[ $path == com/* || $path == org/* ]]; then base=https://repo.maven.apache.org/maven2; fi
     if ! echo "$digest  $name" | sha256sum --check --status 2>/dev/null; then
       curl -fsSL --retry 2 --max-time 90 "$base/$path" -o "$name"
       echo "$digest  $name" | sha256sum --check --status
@@ -39,4 +40,6 @@ runtime=("${runtime[@]/%/.jar}")
   media3 exoplayer 5310778771e37b0c26b418de72e1cd04f676125b82db22fb6054343277cf4263
   media3 exoplayer-dash 962681941c66c8bbae5040e1d0c9922200db883cfea4d19fb91ba75c5cd97a60
   media3 exoplayer-hls cea9f827c5216d6e31d542bf39f6d21493a7b76cb0dcea85823a4f06cfa99881
+  # FFmpeg audio decoders (Jellyfin's build, GPL-3.0) for what the device cannot decode, such as AAC Main.
+  fetch org/jellyfin/media3/media3-ffmpeg-decoder/1.6.1+2/media3-ffmpeg-decoder-1.6.1+2.aar media3-ffmpeg-decoder.aar c34814127291b8094f24c6287322e1cbeb131e6f2da8de7f6773c2765364d7ab
 )

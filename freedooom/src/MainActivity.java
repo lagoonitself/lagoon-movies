@@ -44,6 +44,7 @@ public class MainActivity extends Activity {
     private boolean preferWebPlayer;
     private boolean refreshedExpiredSession;
     private boolean deviceFailed4kDecode;
+    private long stallSizeLimit;
     private boolean deviceUnsupportedDolbyAudio;
     private boolean currentWarmHit;
     private long lastRepeatMs;
@@ -691,6 +692,7 @@ public class MainActivity extends Activity {
         autoFallbackCount = 0;
         refreshedExpiredSession = false;
         deviceFailed4kDecode = false;
+        stallSizeLimit = 0L;
         deviceUnsupportedDolbyAudio = false;
         playPressedElapsedMs = SystemClock.uptimeMillis();
         ActivityLog.play("title", currentMovieTitle, "year", currentYear, "type", mediaType, "imdb", currentImdbId,
@@ -1147,6 +1149,7 @@ public class MainActivity extends Activity {
         StreamSniffer.StreamInfo best = sniffedStreams.get(0);
         if (!best.improvesPlayback(playing, playbackLanguage(), currentOriginalLanguage)
                 || (best.isVerified4K() && deviceFailed4kDecode)
+                || PlaybackRecovery.tooHeavy(stallSizeLimit, best.fileSizeBytes, best.is4K())
                 || !isAudioCompatibleForFailover(best)) {
             if (manual && !liveProgress) nativePlayer.showNotice("Checked · " + sniffedStreams.size() + " streams ready", 3500L);
             return;
@@ -1561,6 +1564,8 @@ public class MainActivity extends Activity {
             if (!isAudioCompatibleForFailover(s)) continue;
             if (fallback < 0) fallback = i;
             if (deviceFailed4kDecode && s.is4K()) continue;
+            if (PlaybackRecovery.tooHeavy(stallSizeLimit, s.fileSizeBytes, s.is4K())) continue;
+            if (s.muffledAudio(playbackLanguage(), currentOriginalLanguage)) continue;
             if (deviceUnsupportedDolbyAudio && !s.hls) {
                 String rel = s.releaseLabel.toLowerCase(java.util.Locale.ROOT);
                 if (rel.contains("ddp") || rel.contains("dd+") || rel.contains("eac3") || rel.contains("dts")) continue;
@@ -1640,6 +1645,30 @@ public class MainActivity extends Activity {
         if (backendResolver != null && currentIdentity != null) backendResolver.invalidateCache(currentIdentity);
         teardownNativeOnly();
         failoverToNextCompatibleOrDialog();
+    }
+
+    /**
+     * This copy is not downloading fast enough. Moves to a lighter one that sounds as good. With mayStay, returns
+     * false when there is none, and the player keeps this copy and loads further ahead.
+     */
+    boolean nativeStalled(NativePlayer source, boolean mayStay) {
+        if (source != nativePlayer) return true;
+        if (sniffedNativeActive && source.hasRenderedFirstFrame()
+                && activeStreamIndex >= 0 && activeStreamIndex < sniffedStreams.size()) {
+            stallSizeLimit = PlaybackRecovery.sizeLimitAfterStall(sniffedStreams.get(activeStreamIndex).fileSizeBytes);
+            if (mayStay) {
+                int next = findNextCompatibleStreamIndex();
+                StreamSniffer.StreamInfo lighter = next < 0 ? null : sniffedStreams.get(next);
+                if (lighter == null || lighter.muffledAudio(playbackLanguage(), currentOriginalLanguage)
+                        || lighter.audioEvidence(playbackLanguage(), currentOriginalLanguage) != StreamSniffer.AudioEvidence.CONFIRMED
+                        || PlaybackRecovery.tooHeavy(stallSizeLimit, lighter.fileSizeBytes, lighter.is4K())) {
+                    stallSizeLimit = 0L;
+                    return false;
+                }
+            }
+        }
+        nativeError(source, 0);
+        return true;
     }
 
     void nativeError(NativePlayer source, int errorCode) {

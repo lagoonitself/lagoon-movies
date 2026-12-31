@@ -31,6 +31,14 @@ import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
+import android.os.Handler;
+import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer;
+import androidx.media3.exoplayer.Renderer;
+import androidx.media3.exoplayer.RendererCapabilities;
+import androidx.media3.exoplayer.audio.AudioRendererEventListener;
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.audio.AudioCapabilities;
@@ -243,7 +251,11 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
             Log.w(TAG, "Buffering timeout · not ready after " + (seekInProgress ? 18 : 10) + "s (cdnMbps="
                 + String.format(Locale.ROOT, "%.1f", lastParallelMbps) + ", workers=" + lastParallelWorkers + ")");
             reportProblem("Buffering timeout", null);
-            activity.nativeError(this, 0);
+            boolean mayStay = rendered && !seekInProgress && ++slowWaits <= 2;
+            if (!activity.nativeStalled(this, mayStay)) {
+                noticeSlowServer();
+                waitLonger();
+            }
         };
         setBackgroundColor(0xff000000);
         video = new SurfaceView(activity);
@@ -333,13 +345,14 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
         long totalRamMb = detectTotalRamMb(activity);
         boolean constrainedRam = totalRamMb > 0 && totalRamMb <= 2600L;
         int targetBufferBytes = constrainedRam ? (48 * 1024 * 1024) : (80 * 1024 * 1024);
-        int minBufferMs = constrainedRam ? 12000 : 18000;
-        int maxBufferMs = constrainedRam ? 30000 : 50000;
+        // Same minimum and maximum: keep topping up. With 12 s and 30 s the downloads stopped until only 12 s were
+        // left, and one slow moment on the server then emptied the buffer.
+        int bufferMs = constrainedRam ? 36000 : 50000;
         int parallelWorkers = ParallelRangeFetcher.SLOW_CDN_WORKERS;
 
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
             .setAllocator(new DefaultAllocator(true, 64 * 1024))
-            .setBufferDurationsMs(minBufferMs, maxBufferMs, 900, 1800)
+            .setBufferDurationsMs(bufferMs, bufferMs, 900, 5000)
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(1500, false)
@@ -354,6 +367,23 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(false)
                     .build();
+            }
+
+            // FFmpeg comes second, so it only gets tracks the device's own decoders turn down.
+            @Override protected void buildAudioRenderers(Context context, int extensionRendererMode,
+                    MediaCodecSelector selector, boolean enableDecoderFallback, AudioSink sink,
+                    Handler handler, AudioRendererEventListener listener, ArrayList<Renderer> out) {
+                out.add(new MediaCodecAudioRenderer(context, getCodecAdapterFactory(), selector,
+                        enableDecoderFallback, handler, listener, sink) {
+                    @Override protected int supportsFormat(MediaCodecSelector codecs, Format format)
+                            throws MediaCodecUtil.DecoderQueryException {
+                        if (PlaybackRecovery.isAacMain(format.codecs)) {
+                            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE);
+                        }
+                        return super.supportsFormat(codecs, format);
+                    }
+                });
+                out.add(new FfmpegAudioRenderer(handler, listener, sink));
             }
         }
             .setEnableDecoderFallback(true)
@@ -699,6 +729,19 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
         post(() -> activity.nativeError(this, error.errorCode));
     }
 
+    private int slowWaits;
+    private boolean slowServerNoticed;
+
+    private void waitLonger() {
+        postDelayed(timeout, 10000L);
+    }
+
+    private void noticeSlowServer() {
+        if (slowServerNoticed) return;
+        slowServerNoticed = true;
+        showNotice("Slow server · Loading further ahead", 5000L);
+    }
+
     private void reportProblem(String what, Throwable error) {
         StringBuilder causes = new StringBuilder();
         for (Throwable c = error; c != null && causes.length() < 1500; c = c.getCause()) {
@@ -727,6 +770,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
             }
             postDelayed(timeout, seekInProgress ? 18000L : 10000L);
         } else {
+            slowWaits = 0;
             if (seekInProgress && s == Player.STATE_READY) {
                 long seekMs = seekStartedElapsedMs > 0L ? (now - seekStartedElapsedMs) : 0L;
                 long landedSec = Math.max(0L, engine.getCurrentPosition() / 1000L);
@@ -749,11 +793,13 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
                 if (rebufferWindowCount >= 3 && rebufferWindowTotalMs >= 5000L) {
                     Log.w(TAG, "Sustained rebuffering detected (" + rebufferWindowCount + "x, "
                         + rebufferWindowTotalMs + "ms in 35s, cdnMbps="
-                        + String.format(Locale.ROOT, "%.1f", lastParallelMbps) + ") -> failing over");
+                        + String.format(Locale.ROOT, "%.1f", lastParallelMbps) + ")");
                     rebufferWindowCount = 0;
                     rebufferWindowTotalMs = 0L;
                     reportProblem("Kept rebuffering", null);
-                    post(() -> activity.nativeError(this, 0));
+                    post(() -> {
+                        if (!released && !activity.nativeStalled(this, true)) noticeSlowServer();
+                    });
                     return;
                 }
             }

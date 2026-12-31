@@ -52,6 +52,9 @@ final class ParallelRangeDataSource extends BaseDataSource {
     private boolean transferOpen;
     private Uri currentUri;
     private long lastReportNs;
+    private Map<String, String> openHeaders;
+    private long position;
+    private long remaining;
     private long fallbackWindowBytes;
     private long fallbackWindowNs;
 
@@ -81,6 +84,9 @@ final class ParallelRangeDataSource extends BaseDataSource {
         if (dataSpec.httpRequestHeaders != null && !dataSpec.httpRequestHeaders.isEmpty()) {
             mergedHeaders.putAll(dataSpec.httpRequestHeaders);
         }
+        openHeaders = mergedHeaders;
+        position = dataSpec.position;
+        remaining = reqLen;
         fetcher = new ParallelRangeFetcher(url, mergedHeaders, dataSpec.position, reqLen, maxWorkers);
         long len;
         try {
@@ -123,6 +129,9 @@ final class ParallelRangeDataSource extends BaseDataSource {
         int n = fetcher.read(buffer, offset, length);
         if (n < 0) return C.RESULT_END_OF_INPUT;
         if (n > 0) {
+            position += n;
+            if (remaining > 0L) remaining -= n;
+            if (fetcher.shouldGoParallel()) goParallel();
             bytesTransferred(n);
             if (observer != null) {
                 long now = System.nanoTime();
@@ -133,6 +142,23 @@ final class ParallelRangeDataSource extends BaseDataSource {
             }
         }
         return n;
+    }
+
+    /** The host slowed down after earning a single connection: continue from this byte with several. */
+    private void goParallel() {
+        if (remaining == 0L) return;
+        ParallelRangeFetcher next = new ParallelRangeFetcher(
+            currentUri.toString(), openHeaders, position, remaining, maxWorkers);
+        try {
+            next.open();
+        } catch (IOException | RuntimeException e) {
+            try { next.close(); } catch (Exception ignored) {}
+            return;
+        }
+        Log.i("Freedooom", "Single connection too slow; continuing with " + next.activeWorkerCount());
+        ParallelRangeFetcher old = fetcher;
+        fetcher = next;
+        try { old.close(); } catch (Exception ignored) {}
     }
 
     @Override public Uri getUri() {
