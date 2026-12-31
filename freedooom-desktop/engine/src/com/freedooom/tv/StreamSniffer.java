@@ -249,14 +249,22 @@ final class StreamSniffer {
         final String codec;
         final int channels;
         final boolean secondary;
+        /** AAC Main at a very low bitrate: nothing above 8 kHz, so voices sound muffled. */
+        final boolean muffled;
 
         AudioTrack(String mime, int channels, boolean secondary) {
+            this(mime, channels, secondary, false);
+        }
+
+        AudioTrack(String mime, int channels, boolean secondary, boolean muffled) {
             this.codec = audioCodecName(mime);
             this.channels = channels;
             this.secondary = secondary;
+            this.muffled = muffled;
         }
 
         static AudioTrack better(AudioTrack a, AudioTrack b) {
+            if (a.secondary == b.secondary && a.muffled != b.muffled) return a.muffled ? b : a;
             return audioPreference(a.channels, 0, a.secondary) >= audioPreference(b.channels, 0, b.secondary) ? a : b;
         }
     }
@@ -615,7 +623,8 @@ final class StreamSniffer {
             int quality = height >= 2000 ? 5 : height >= 1400 ? 4 : height >= 1000 ? 3
                 : height >= 700 ? 2 : height > 0 ? 1 : 0;
             AudioTrack track = audioTracks.get(canonicalLanguage(wanted));
-            int audioTie = track == null ? 0 : track.secondary ? -500 : Math.min(8, track.channels) * 100;
+            int audioTie = track == null ? 0 : track.secondary ? -500 : track.muffled ? -300
+                : Math.min(8, track.channels) * 100;
             int tie = audioTie + (containerVerifiedDims ? 4000 : 0) + (seekable && !hls && !dash ? 1000 : 0)
                 + (seekable && !hls && !dash && ParallelRangeFetcher.isR2(url) ? 3000 : 0)
                 + (masterPlaylist ? 400 : 0)
@@ -629,8 +638,13 @@ final class StreamSniffer {
                 && audioEvidence(preferred,original) != AudioEvidence.MISMATCH;
         }
 
+        boolean muffledAudio(String preferred, String original) {
+            AudioTrack track = audioTracks.get(canonicalLanguage("Original".equalsIgnoreCase(preferred) ? original : preferred));
+            return track != null && track.muffled;
+        }
+
         boolean idealFor(String preferred, String original) {
-            return canPrepare(preferred,original) && !hls && !dash && isVerified4K()
+            return canPrepare(preferred,original) && !muffledAudio(preferred, original) && !hls && !dash && isVerified4K()
                 && audioEvidence(preferred, original) == AudioEvidence.CONFIRMED;
         }
 
@@ -1849,11 +1863,12 @@ final class StreamSniffer {
 
     /** Sorts one tagged audio track into the playable list or the undecodable map by whether its codec decodes here. */
     private static void addAudioTrack(String label, String mime, List<String> playable, Map<String, String> undecodable,
-                                      Map<String, AudioTrack> tracks, int channels, boolean secondary) {
+                                      Map<String, AudioTrack> tracks, int channels, boolean secondary,
+                                      boolean muffled) {
         if (label == null || label.isEmpty()) return;
         if (canDecodeAudio(mime)) {
             if (!playable.contains(label)) playable.add(label);
-            tracks.merge(label, new AudioTrack(mime, channels, secondary), AudioTrack::better);
+            tracks.merge(label, new AudioTrack(mime, channels, secondary, muffled), AudioTrack::better);
         } else if (!undecodable.containsKey(label)) {
             undecodable.put(label, audioCodecName(mime));
         }
@@ -2001,6 +2016,7 @@ final class StreamSniffer {
                     String codecId = "";
                     int channels = 0;
                     boolean secondary = false;
+                    int aacProfile = 0;
                     int tpos = bodyStart;
                     while (tpos < bodyEnd) {
                         long[] tid = readEbmlVint(buf, bodyEnd, tpos, true);
@@ -2018,6 +2034,8 @@ final class StreamSniffer {
                             trackName = new String(buf, ts, te - ts, StandardCharsets.UTF_8);
                         } else if (tid[0] == 0x86L && te > ts && (te - ts) <= 64) { // CodecID (A_EAC3, A_DTS, ...)
                             codecId = new String(buf, ts, te - ts, StandardCharsets.US_ASCII).replace("\0", "").trim();
+                        } else if (tid[0] == 0x63A2L && te > ts) { // CodecPrivate: AAC keeps its profile in the top 5 bits
+                            aacProfile = (buf[ts] & 0xFF) >> 3;
                         } else if (tid[0] == 0x55AFL || tid[0] == 0x55ACL) { // Commentary / visual description
                             secondary |= readBigEndianUint(buf, ts, te) != 0;
                         } else if (tid[0] == 0xE1L) { // Audio
@@ -2052,7 +2070,8 @@ final class StreamSniffer {
                     if (label == null && !langRaw.isEmpty() && !"und".equalsIgnoreCase(langRaw)) label = langRaw;
                     if (label != null) {
                         if (trackType == 2) addAudioTrack(label, matroskaAudioMime(codecId), audios, undecodable,
-                            tracks, channels, secondary || trackName.toLowerCase(Locale.ROOT).contains("commentary"));
+                            tracks, channels, secondary || trackName.toLowerCase(Locale.ROOT).contains("commentary"),
+                            codecId.startsWith("A_AAC") && aacProfile == 1);
                         else if (trackType == 17 && !subs.contains(label)) subs.add(label);
                     }
                 }
@@ -2179,7 +2198,7 @@ final class StreamSniffer {
                         } else if (!lang.isEmpty() && !"und".equals(lang)) {
                             String canon = canonicalLanguage(lang);
                             String label = canon != null ? canon : lang;
-                            if ("soun".equals(handler)) addAudioTrack(label, mp4AudioMime(sampleEntry), audios, undecodable, tracks, 0, false);
+                            if ("soun".equals(handler)) addAudioTrack(label, mp4AudioMime(sampleEntry), audios, undecodable, tracks, 0, false, false);
                             else if (("sbtl".equals(handler) || "text".equals(handler)) && !subs.contains(label)) subs.add(label);
                         }
                     }

@@ -56,7 +56,11 @@ public final class DesktopMain {
 
         Prefs prefs = new Prefs(new File(data, "playback.json"));
         DesktopController controller = new DesktopController(prefs, new File(assetsDir), new File(data, "cache"));
+        System.setProperty("http.KeepAlive.remainingData", "0"); // do not read a cancelled answer to its end
+        System.setProperty("http.maxConnections", "16"); // idle connections kept per server; the default of 5 made most requests reconnect
+        TurboCache.setLogger(DesktopMain::log);
         StreamProxy proxy = new StreamProxy();
+        proxy.useDisk(new File(new File(data, "cache"), "films"));
         controller.attachProxy(proxy);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 64);
@@ -76,6 +80,7 @@ public final class DesktopMain {
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try { controller.shutdown(); } catch (Throwable ignored) {}
+            proxy.close();
             prefs.flush();
         }));
 
@@ -96,6 +101,7 @@ public final class DesktopMain {
             } catch (IOException ignored) {}
             log("Shell closed stdin; shutting down");
             try { controller.shutdown(); } catch (Throwable ignored) {}
+            proxy.close();
             prefs.flush();
             Runtime.getRuntime().halt(0);
         }, "freedooom-stdin");

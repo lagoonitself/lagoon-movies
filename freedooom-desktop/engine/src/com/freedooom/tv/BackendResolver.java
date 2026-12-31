@@ -134,6 +134,13 @@ final class BackendResolver {
 
     static volatile ProviderListener providerListener;
 
+    /** Gets the best copy ready while the viewer is still on its page. */
+    interface Prewarmer {
+        void prewarm(StreamSniffer.StreamInfo top, MediaIdentity identity);
+    }
+
+    static volatile Prewarmer prewarmer;
+
     private static void report(String name, String result, String reason, int streams, long elapsedMs, boolean prefetch) {
         ProviderListener l = providerListener;
         if (l != null) l.onProvider(name, result, reason, streams, elapsedMs, prefetch);
@@ -767,7 +774,9 @@ final class BackendResolver {
                     StreamSniffer.StreamInfo top = ranked.streams.get(0);
                     if (top != null && top.seekable && ParallelRangeFetcher.shouldAccelerateUrl(top.url, -1L)
                             && !ParallelRangeFetcher.isLoopbackHost(StreamBackend.safeHost(top.url))) {
-                        ParallelRangeFetcher.prewarm(top.url, top.headers);
+                        Prewarmer p = prewarmer;
+                        if (p != null) p.prewarm(top, identity);
+                        else ParallelRangeFetcher.prewarm(top.url, top.headers);
                     }
                 }
             }

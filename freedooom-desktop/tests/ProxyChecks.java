@@ -87,7 +87,7 @@ public class ProxyChecks {
             assert simultaneous.get() >= 2 : "No overlapping HTTP ranges";
             int beforeSeek = requests.get();
             assert Arrays.equals(read(movie, "bytes=799993-5123456", 206), Arrays.copyOfRange(bytes, 799993, 5123457));
-            assert requests.get() - beforeSeek > 1 : "Seek fell back to one socket";
+            assert requests.get() == beforeSeek : "Data that was already here was downloaded again";
             System.out.println("R2 fixture passed with concurrent ranges and cap " + ParallelRangeFetcher.DESKTOP_WORKERS);
             String hls = proxy.register(base + "/index.m3u8", Map.of(), true, false);
             String playlist = new String(read(hls, "bytes=0-", 200), StandardCharsets.UTF_8);

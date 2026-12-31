@@ -69,9 +69,12 @@ class Player extends EventEmitter {
       '--load-stats-overlay=no', '--load-console=no', '--load-auto-profiles=no', '--load-select=no',
       '--load-positioning=no', '--load-commands=no', '--load-context-menu=no',
       '--input-ipc-server=' + this.ipcPath, '--script=' + this.scriptPath,
-      '--hr-seek=yes', '--hwdec=auto-safe', '--vo=gpu-next,gpu', '--profile=fast',
-      '--cache=yes', '--demuxer-max-bytes=400MiB', '--demuxer-max-back-bytes=96MiB', '--demuxer-readahead-secs=60',
-      '--cache-pause-wait=1.2', '--network-timeout=12',
+      '--hr-seek=no', '--hwdec=auto-safe', '--vo=gpu-next,gpu', '--profile=fast',
+      '--cache=yes', // The engine holds the long buffer on disk; mpv only needs enough to never touch the network itself.
+      '--demuxer-max-bytes=160MiB', '--demuxer-max-back-bytes=96MiB', '--demuxer-readahead-secs=20',
+      // Subtitles inside the film would otherwise make every skip begin up to ten seconds early: 3.4 MB more on a 4K film.
+      '--demuxer-mkv-subtitle-preroll=no',
+      '--cache-pause-wait=0.5', '--network-timeout=12',
       '--demuxer-lavf-o-add=extension_picky=0', '--demuxer-lavf-o-add=allowed_segment_extensions=ALL',
       '--hls-bitrate=max', '--sub-auto=no', '--audio-display=no', '--audio-file-auto=no',
       '--osd-fonts-dir=' + this.fontsDir, '--osd-font=Lagoon Sans', '--sub-font=Lagoon Sans', '--sub-font-size=44',

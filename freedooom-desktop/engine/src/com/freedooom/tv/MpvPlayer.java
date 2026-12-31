@@ -91,6 +91,10 @@ final class MpvPlayer {
     private String lastOscJson = "";
     private ScheduledFuture<?> timeout;
     private String sid = "";
+    private double sentDuration;
+    private int readAhead;
+    private int slowWaits;
+    private boolean slowNoticed;
 
     MpvPlayer(DesktopController activity, String titleLine, Map<String, Object> movie, long resume,
               Map<String, String> headers, String preferredLanguage, String originalLanguage,
@@ -138,6 +142,7 @@ final class MpvPlayer {
         StreamProxy proxy = activity.proxy();
         String playUrl = proxy.register(streamUrl, headers, hls, dash);
         sid = StreamProxy.sidOf(playUrl);
+        if (resumeMs > 1000L && !hls && !dash) proxy.prepare(streamUrl, headers, resumeMs / 1000.0);
         String targetLang = !savedManualAudio.isEmpty() ? savedManualAudio
             : (wantsSpecificLanguage() ? preferredLanguage : originalLanguage);
         List<Object> alang = new ArrayList<>();
@@ -226,6 +231,11 @@ final class MpvPlayer {
         loaded = MiniJson.bool(t, "loaded", loaded);
         if (t.containsKey("pos")) posSec = MiniJson.numDouble(t, "pos", posSec);
         if (t.containsKey("dur")) durSec = MiniJson.numDouble(t, "dur", durSec);
+        if (durSec > 0 && durSec != sentDuration) activity.proxy().setDuration(sid, sentDuration = durSec);
+        // mpv reads 160 MB ahead without pause unless told otherwise, and a skip has to wait for the read it is in. With
+        // the engine holding the long buffer it needs only a little. Streams without ranges still rely on mpv's own.
+        int wanted = activity.proxy().buffers(sid) ? 10 : 3600;
+        if (loaded && wanted != readAhead) mpv("set_property", "cache-secs", readAhead = wanted);
         paused = MiniJson.bool(t, "paused", paused);
         cachePaused = MiniJson.bool(t, "cache", cachePaused);
         seeking = MiniJson.bool(t, "seeking", seeking);
@@ -361,14 +371,9 @@ final class MpvPlayer {
                     rebufferWindowCount++;
                 }
             }
-            timeout = activity.main.schedule(() -> activity.post(() -> {
-                if (!released && playbackState == STATE_BUFFERING) {
-                    DesktopMain.log("Player " + session + " buffering for 10s -> failing over");
-                    reportProblem("Buffering timeout");
-                    activity.nativeError(this, 0);
-                }
-            }), 10000L, TimeUnit.MILLISECONDS);
+            watchBuffering();
         } else {
+            slowWaits = 0;
             if (seekInProgress && s == STATE_READY) logSeekReady("Seek ready");
             if (rendered && rebufferEnterMs > 0L) {
                 rebufferWindowTotalMs += Math.max(0L, now - rebufferEnterMs);
@@ -378,11 +383,13 @@ final class MpvPlayer {
                     StreamProxy.Session ps = activity.proxy().session(sid);
                     DesktopMain.log("Sustained rebuffering detected (" + rebufferWindowCount + "x, "
                         + rebufferWindowTotalMs + "ms in 35s, cdnMbps="
-                        + String.format(Locale.ROOT, "%.1f", ps != null ? ps.lastMbps : 0.0) + ") -> failing over");
+                        + String.format(Locale.ROOT, "%.1f", ps != null ? ps.lastMbps : 0.0) + ")");
                     reportProblem("Kept rebuffering");
                     rebufferWindowCount = 0;
                     rebufferWindowTotalMs = 0L;
-                    activity.post(() -> activity.nativeError(this, 0));
+                    activity.post(() -> {
+                        if (!released && !activity.nativeStalled(this, true)) noticeSlowServer();
+                    });
                     return;
                 }
             }
@@ -394,6 +401,31 @@ final class MpvPlayer {
                 startNextEpisodeCountdown(6);
             }
         }
+    }
+
+    /** Ten seconds without a picture is a dead server, unless the data is still coming in. */
+    private void watchBuffering() {
+        timeout = activity.main.schedule(() -> activity.post(() -> {
+            if (released || playbackState != STATE_BUFFERING) return;
+            if (activity.proxy().isArriving(sid) && ++slowWaits <= 3) {
+                noticeSlowServer();
+                watchBuffering();
+                return;
+            }
+            DesktopMain.log("Player " + session + " buffering for too long -> failing over");
+            reportProblem("Buffering timeout");
+            activity.nativeStalled(this, false);
+        }), 10000L, TimeUnit.MILLISECONDS);
+    }
+
+    private void noticeSlowServer() {
+        if (slowNoticed) return;
+        slowNoticed = true;
+        showNotice("Slow server · Loading further ahead", 5000L);
+    }
+
+    String streamSession() {
+        return sid;
     }
 
     private void onRenderedFirstFrame() {
@@ -760,6 +792,9 @@ final class MpvPlayer {
         }
         boolean ended = playbackState == STATE_ENDED;
         switch (parts[0]) {
+            case "hint": // pointing at the timeline: have that moment ready before the click
+                if (isSeekable()) activity.proxy().hint(sid, index);
+                return;
             case "toggle":
                 if (nextCountdownActive) { triggerNextNow(); return; }
                 if (!paused && !ended) { pause(); break; }
@@ -781,7 +816,8 @@ final class MpvPlayer {
                     break;
                 }
                 beginSeek(Math.max(0L, index));
-                mpv("seek", Math.max(0, index), "absolute");
+                // Start at the keyframe before the spot. An exact start would first download and decode everything between.
+                mpv("seek", Math.max(0, index), "absolute+keyframes");
                 break;
             case "forward":
                 if (!isSeekable()) {
@@ -789,7 +825,7 @@ final class MpvPlayer {
                     break;
                 }
                 beginSeek(Math.max(0L, currentPositionMs() / 1000L) + 10L);
-                mpv("seek", 10, "relative");
+                mpv("seek", 10, smallStep(10));
                 break;
             case "rewind":
                 if (!isSeekable()) {
@@ -797,7 +833,7 @@ final class MpvPlayer {
                     break;
                 }
                 beginSeek(Math.max(0L, currentPositionMs() / 1000L - 10L));
-                mpv("seek", -10, "relative");
+                mpv("seek", -10, smallStep(-10));
                 break;
             case "audio":
                 select("audio", index, true);
@@ -828,11 +864,21 @@ final class MpvPlayer {
         refresh();
     }
 
+    /**
+     * Exactly ten seconds when that part is here already. Otherwise the nearest keyframe: an exact picture would first
+     * need everything since the keyframe before it.
+     */
+    private String smallStep(int seconds) {
+        double target = Math.max(0.0, currentPositionMs() / 1000.0 + seconds);
+        return hls || dash || activity.proxy().ready(sid, target) ? "relative+exact" : "relative+keyframes";
+    }
+
     private void beginSeek(long targetSec) {
         seekFromSec = Math.max(0L, currentPositionMs() / 1000L);
         seekTargetSec = targetSec;
         seekStartedElapsedMs = DesktopController.uptimeMillis();
         seekInProgress = true;
+        activity.proxy().jump(sid, targetSec);
         DesktopMain.log("Seek requested: from=" + seekFromSec + "s to=" + seekTargetSec + "s");
     }
 

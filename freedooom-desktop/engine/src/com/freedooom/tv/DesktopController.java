@@ -58,6 +58,7 @@ final class DesktopController {
     private boolean preferWebPlayer;
     private boolean refreshedExpiredSession;
     private boolean deviceFailed4kDecode;
+    private long stallSizeLimit;
     private boolean deviceUnsupportedDolbyAudio;
     private boolean currentWarmHit;
     private long currentResumeMs;
@@ -138,6 +139,9 @@ final class DesktopController {
         providerHealth.loadRemembered(progress.getString("rememberedBackends", ""));
         providerHealth.loadManualAudio(progress.getString("manualAudioOverrides", ""));
         ParallelRangeFetcher.loadHostSpeeds(progress.getString("hostConnMbps", ""));
+        BackendResolver.prewarmer = (top, identity) -> {
+            if (!top.hls && !top.dash) proxy.prepare(top.url, top.headers, savedSeconds(identity.progressKey()));
+        };
         BackendResolver.providerListener = (name, result, reason, streams, ms, prefetch) ->
             DesktopMain.activity("provider", null, "provider", name, "result", result, "reason", reason,
                 "streams", streams, "ms", ms, "prefetch", prefetch);
@@ -282,6 +286,13 @@ final class DesktopController {
             MediaIdentity.parseRuntimeMinutes(q.get("runtime")));
         backendResolver.prefetch(prefetchId);
         DesktopMain.log("Predictive 4K prefetch started for " + prefetchId.displayTitle() + " (" + reqLang + ")");
+    }
+
+    /** Where the viewer left this film, or 0. */
+    private double savedSeconds(String key) {
+        Map<String, Object> positions = MiniJson.asObject(safeParse(progress.getString("positions", "{}")));
+        Map<String, Object> saved = positions == null ? null : MiniJson.asObject(positions.get(key));
+        return saved == null ? 0 : MiniJson.numDouble(saved, "seconds", 0);
     }
 
     private String handleRecommendationsRequest(Map<String, String> q) {
@@ -762,6 +773,7 @@ final class DesktopController {
         autoFallbackCount = 0;
         refreshedExpiredSession = false;
         deviceFailed4kDecode = false;
+        stallSizeLimit = 0L;
         deviceUnsupportedDolbyAudio = false;
         playPressedElapsedMs = uptimeMillis();
         recordRecSignal("play", mediaType, currentImdbId, currentTmdbId, currentMovieId,
@@ -1304,6 +1316,13 @@ final class DesktopController {
             activeAttemptId, playPressedElapsedMs, backendPickedElapsedMs, currentWarmHit);
         nativePlayer.setSources(buildSourceLabels(), activeStreamIndex);
         nativePlayer.start();
+        List<StreamSniffer.StreamInfo> copies = new ArrayList<>();
+        for (StreamSniffer.StreamInfo s : sniffedStreams) {
+            // Listed sizes are often rounded, so allow half a percent; the engine checks the real size and contents.
+            if (s != info && !s.hls && !s.dash && info.fileSizeBytes > 0 && s.fileSizeBytes > 0
+                    && Math.abs(s.fileSizeBytes - info.fileSizeBytes) <= info.fileSizeBytes / 200) copies.add(s);
+        }
+        if (!copies.isEmpty()) proxy.addCopies(nativePlayer.streamSession(), copies);
         DesktopMain.activity("source", null, "server", sourceTag, "host", StreamBackend.safeHost(info.url),
             "badge", info.displayBadge(preferredLanguage), "release", info.releaseLabel, "evidence", evidence.name(),
             "format", info.hls ? "hls" : info.dash ? "dash" : "file", "seekable", info.seekable,
@@ -1598,9 +1617,38 @@ final class DesktopController {
             }
         }
         for (int i = Math.max(0, fromIdx); i < sniffedStreams.size(); i++) {
+            StreamSniffer.StreamInfo s = sniffedStreams.get(i);
+            if (isAudioCompatibleForFailover(s) && !s.muffledAudio(preferredLanguage, currentOriginalLanguage)
+                && !PlaybackRecovery.tooHeavy(stallSizeLimit, s.fileSizeBytes, s.is4K())) return i;
+        }
+        for (int i = Math.max(0, fromIdx); i < sniffedStreams.size(); i++) {
             if (isAudioCompatibleForFailover(sniffedStreams.get(i))) return i;
         }
         return -1;
+    }
+
+    /**
+     * This copy is not downloading fast enough. Moves to a lighter one that sounds as good. With mayStay, returns
+     * false when there is none, and the player keeps this copy and loads further ahead.
+     */
+    boolean nativeStalled(MpvPlayer source, boolean mayStay) {
+        if (source != nativePlayer) return true;
+        if (sniffedNativeActive && source.hasRenderedFirstFrame()
+                && activeStreamIndex >= 0 && activeStreamIndex < sniffedStreams.size()) {
+            stallSizeLimit = PlaybackRecovery.sizeLimitAfterStall(sniffedStreams.get(activeStreamIndex).fileSizeBytes);
+            if (mayStay) {
+                int next = findNextCompatibleStreamIndex(activeStreamIndex + 1);
+                StreamSniffer.StreamInfo lighter = next < 0 ? null : sniffedStreams.get(next);
+                if (lighter == null || lighter.muffledAudio(preferredLanguage, currentOriginalLanguage)
+                        || lighter.audioEvidence(preferredLanguage, currentOriginalLanguage) != StreamSniffer.AudioEvidence.CONFIRMED
+                        || PlaybackRecovery.tooHeavy(stallSizeLimit, lighter.fileSizeBytes, lighter.is4K())) {
+                    stallSizeLimit = 0L;
+                    return false;
+                }
+            }
+        }
+        nativeError(source, 0);
+        return true;
     }
 
     /** Fails over cleanly when a stream's audio codec cannot be decoded. */

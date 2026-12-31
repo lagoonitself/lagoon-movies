@@ -492,6 +492,19 @@ local function seek_from_x(hb, x)
   return frac * sb.dur
 end
 
+-- Tells the engine where on the timeline the viewer is pointing, so that moment is downloaded before the click.
+local hinted_at, hint_timer = -100, nil
+local function hint_soon()
+  if hint_timer then return end
+  hint_timer = mp.add_timeout(drag_seek and 0.09 or 0.06, function()
+    hint_timer = nil
+    local target = drag_seek or hover_seek
+    if not target or session == '0' or math.abs(target - hinted_at) < 2 then return end
+    hinted_at = target
+    control('hint:' .. tostring(math.floor(target + 0.5)))
+  end)
+end
+
 mp.observe_property('mouse-pos', 'native', function(_, m)
   if not m then return end
   local moved = math.abs((m.x or 0) - mouse.x) + math.abs((m.y or 0) - mouse.y) > 1
@@ -505,6 +518,7 @@ mp.observe_property('mouse-pos', 'native', function(_, m)
     if hb then drag_seek = seek_from_x(hb, mouse.x) end
   end
   render()
+  if moved and (drag_seek or hover_seek) then hint_soon() end
 end)
 
 mp.add_forced_key_binding('MBTN_LEFT', 'fd-click', function(e)

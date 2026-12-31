@@ -34,6 +34,7 @@ async function check() {
   const click = selector => js('document.querySelector(' + JSON.stringify(selector) + ').click()')
   const tab = name => click('[data-tab="' + name + '"]')
   await until(() => js("document.querySelectorAll('[data-tab]').length === 7 && !!document.querySelector('.fd-detail-back')"))
+  await until(() => js('providers.length > 0')) // loaded with the same function that is replaced below
   // Simulate the primary catalog timing out without relying on a remote service.
   const fallback = await js(`(async () => {
     const original = get

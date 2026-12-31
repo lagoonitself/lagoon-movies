@@ -6,6 +6,8 @@ Every application built in this repository (Android TV, Android Mobile, Desktop,
 - GitHub profile link: `https://github.com/lagoonitself`
 - Tone: fun, lighthearted, self-aware meme cringe (e.g., `(╯°□°)╯︵ ┻━┻ "works on my TV, ship it"` — `Made with questionable amounts of love & caffeine by Anil (lagoonitself)`).
 
+**Unfinished work:** read `HANDOFF.md` before touching streaming, skipping or downloads.
+
 ## Verification & Build Commands (Lagoon Movies)
 - **Android TV tests**: `bash freedooom/tests/run.sh`
 - **Android Mobile tests**: `bash freedooom-mobile/tests/run.sh`

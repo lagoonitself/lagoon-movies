@@ -40,16 +40,84 @@ final class StreamProxy {
         volatile long totalLen = -1L;
         volatile double lastMbps;
         volatile int lastWorkers;
+        volatile String segmentType; // of segments that could be passed on as they are
+        final SegmentCache segments;
+        volatile TurboFile film;
+        final java.util.List<StreamSniffer.StreamInfo> copies = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         Session(String id, String url, Map<String, String> headers, boolean hls) {
             this.id = id;
             this.url = url;
             this.headers = headers;
             this.hls = hls;
+            this.segments = hls ? new SegmentCache(headers) : null;
         }
     }
 
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private volatile TurboCache films = new TurboCache(null, 0L, 192, new TurboFile.Tuning());
+
+    /** Keeps films on disk instead of in memory, so the whole film can be ahead of the player. */
+    void useDisk(java.io.File dir) {
+        films = new TurboCache(dir, 6L * 1024 * 1024 * 1024, 192, new TurboFile.Tuning());
+    }
+
+    /** Opens a film the viewer is looking at, up to the point where it would start. */
+    void prepare(String url, Map<String, String> headers, double resumeSec) {
+        films.prepare(url, headers, resumeSec);
+    }
+
+    /** The viewer points at this moment on the timeline. */
+    void hint(String sid, double seconds) {
+        Session s = sessions.get(sid);
+        if (s == null) return;
+        if (s.segments != null) s.segments.hint(seconds, false);
+        else if (s.film != null) s.film.hintTime(seconds);
+    }
+
+    /** Whether the engine keeps the long buffer for this stream, so the player needs only a short one. */
+    boolean buffers(String sid) {
+        Session s = sessions.get(sid);
+        return s != null && (s.film != null || s.segments != null);
+    }
+
+    /** Whether this moment is already on this computer. */
+    boolean ready(String sid, double seconds) {
+        Session s = sessions.get(sid);
+        return s != null && s.film != null && s.film.ready(seconds);
+    }
+
+    /** The player is being sent here right now. */
+    void jump(String sid, double seconds) {
+        Session s = sessions.get(sid);
+        if (s == null) return;
+        if (s.segments != null) s.segments.hint(seconds, true);
+        else if (s.film != null) s.film.jumpTime(seconds);
+    }
+
+    /** Other sources that list a file of the same size. The engine compares the contents before using them. */
+    void addCopies(String sid, java.util.List<StreamSniffer.StreamInfo> copies) {
+        Session s = sessions.get(sid);
+        if (s == null) return;
+        s.copies.addAll(copies);
+        if (s.film != null) for (StreamSniffer.StreamInfo copy : copies) s.film.addMirror(copy.url, copy.headers);
+    }
+
+    void setDuration(String sid, double seconds) {
+        Session s = sessions.get(sid);
+        if (s != null && s.film != null) s.film.setDuration(seconds);
+    }
+
+    /** True while bytes keep coming, however slowly: waiting is better than starting over elsewhere. */
+    boolean isArriving(String sid) {
+        Session s = sessions.get(sid);
+        if (s == null) return false;
+        return s.segments != null ? s.segments.isArriving() : s.film != null && s.film.isArriving();
+    }
+
+    void close() {
+        films.close();
+    }
 
     /** Registers a stream and returns the loopback URL mpv should open. */
     String register(String url, Map<String, String> headers, boolean hls, boolean dash) {
@@ -85,7 +153,11 @@ final class StreamProxy {
 
     /** Forgets a session shortly after its player is gone (mpv may still be finishing in-flight reads). */
     void remove(String sid) {
-        if (sid != null) REAPER.schedule(() -> sessions.remove(sid), 20, java.util.concurrent.TimeUnit.SECONDS);
+        if (sid == null) return;
+        Session s = sessions.get(sid);
+        if (s != null && s.film != null) s.film.park();
+        if (s != null && s.segments != null) s.segments.close();
+        REAPER.schedule(() -> sessions.remove(sid), 20, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     /** Session id of a URL returned by {@link #register}. */
@@ -149,6 +221,7 @@ final class StreamProxy {
             long reqLen = hasRange && range[1] >= 0 ? (range[1] - start + 1) : -1L;
             boolean head = "HEAD".equalsIgnoreCase(ex.getRequestMethod());
 
+            if (TurboCache.supports(s.url) && serveTurbo(ex, s, name, start, reqLen, hasRange, head)) return;
             if (ParallelRangeFetcher.shouldAccelerateUrl(s.url, reqLen)) {
                 serveAccelerated(ex, s, name, start, reqLen, hasRange, head);
             } else {
@@ -160,6 +233,53 @@ final class StreamProxy {
         } finally {
             ex.close();
         }
+    }
+
+    /** Serves from the shared film store. False when this server cannot do ranges and the plain path has to. */
+    private boolean serveTurbo(HttpExchange ex, Session s, String name, long start, long reqLen,
+                               boolean hasRange, boolean head) throws IOException {
+        TurboFile film;
+        try {
+            film = films.get(s.url, s.headers);
+        } catch (IOException e) {
+            DesktopMain.log("Turbo open failed (" + StreamBackend.safeHost(s.url) + "): " + e.getMessage());
+            return false;
+        }
+        if (film == null) return false;
+        if (s.film != film) {
+            s.film = film;
+            for (StreamSniffer.StreamInfo copy : s.copies) film.addMirror(copy.url, copy.headers);
+        }
+        long total = film.length();
+        s.totalLen = total;
+        if (start >= total) {
+            ex.getResponseHeaders().set("Content-Range", "bytes */" + total);
+            ex.sendResponseHeaders(416, -1);
+            return true;
+        }
+        long len = reqLen > 0 ? Math.min(reqLen, total - start) : total - start;
+        ex.getResponseHeaders().set("Content-Type", contentTypeFor(name));
+        ex.getResponseHeaders().set("Accept-Ranges", "bytes");
+        if (hasRange) ex.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + (start + len - 1) + "/" + total);
+        if (head) {
+            ex.getResponseHeaders().set("Content-Length", String.valueOf(len));
+            ex.sendResponseHeaders(hasRange ? 206 : 200, -1);
+            return true;
+        }
+        ex.sendResponseHeaders(hasRange ? 206 : 200, len);
+        byte[] buf = new byte[256 * 1024];
+        try (TurboFile.Reader reader = film.reader(start); OutputStream os = ex.getResponseBody()) {
+            for (long left = len; left > 0;) {
+                int n = reader.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n < 0) break;
+                os.write(buf, 0, n);
+                left -= n;
+                double mbps = film.throughputMbps();
+                if (mbps > 0) s.lastMbps = mbps;
+                s.lastWorkers = film.activeConnections();
+            }
+        }
+        return true;
     }
 
     private void serveAccelerated(HttpExchange ex, Session s, String name, long start, long reqLen,
@@ -264,6 +384,7 @@ final class StreamProxy {
             // mpv asks for "bytes=0-" on every open; that is a whole-resource read (playlists must be rewritten).
             if (range != null && (parsedRange == null || (parsedRange[0] == 0L && parsedRange[1] < 0L))) range = null;
             boolean head = "HEAD".equalsIgnoreCase(ex.getRequestMethod());
+            if (range == null && !head && s.segments != null && s.segments.knows(target) && serveSegment(ex, s, target)) return;
             HttpURLConnection conn = open(target, s.headers, range);
             int code = conn.getResponseCode();
             if (code >= 400) {
@@ -347,7 +468,90 @@ final class StreamProxy {
         }
     }
 
+    /** False when this turned out not to be a media segment. */
+    private boolean serveSegment(HttpExchange ex, Session s, String target) throws IOException {
+        SegmentCache.Fetch f = s.segments.request(target, s.segmentType != null);
+        try {
+            return serveSegment(ex, s, target, f);
+        } finally {
+            f.release();
+        }
+    }
+
+    private boolean serveSegment(HttpExchange ex, Session s, String target, SegmentCache.Fetch f) throws IOException {
+        byte[] peek = new byte[PEEK_SIZE];
+        String usual = s.segmentType;
+        if (usual != null && f.held()) {
+            // The player opens this one early and does nothing else until it is answered, so answer before the data comes.
+            ex.getResponseHeaders().set("Content-Type", usual);
+            ex.sendResponseHeaders(200, 0);
+            sendSegment(ex, s, f, 0);
+            return true;
+        }
+        try {
+            f.await(PEEK_SIZE);
+        } catch (IOException e) {
+            DesktopMain.log("Segment failed (" + StreamBackend.safeHost(target) + "): " + e.getMessage());
+            ex.sendResponseHeaders("HTTP 404".equals(e.getMessage()) ? 404 : 502, -1);
+            return true;
+        }
+        int got = Math.max(0, f.copy(0, peek));
+        if (new String(peek, 0, got, StandardCharsets.UTF_8).replace("\ufeff", "").stripLeading().startsWith("#EXTM3U")) return false;
+        String type = f.type().toLowerCase(Locale.ROOT);
+        int skip = got > 0 ? StreamSniffer.findDisguisedMediaOffset(peek, got) : 0;
+        if (skip > 0) type = isTsAt(peek, skip, got) ? "video/mp2t" : "video/mp4";
+        else if (type.startsWith("image/") && isTsAt(peek, 0, got)) type = "video/mp2t";
+        else if (type.startsWith("image/") && isFmp4At(peek, 0, got)) type = "video/mp4";
+        ex.getResponseHeaders().set("Content-Type", type.isEmpty() ? "application/octet-stream" : type);
+        long expected = f.expected();
+        ex.sendResponseHeaders(200, expected > skip ? expected - skip : 0);
+        s.segmentType = skip == 0 && !type.isEmpty() ? type : null; // only when these segments need no repair
+        sendSegment(ex, s, f, skip);
+        return true;
+    }
+
+    private static void sendSegment(HttpExchange ex, Session s, SegmentCache.Fetch f, int skip) throws IOException {
+        long t0 = System.nanoTime();
+        byte[] buf = new byte[128 * 1024];
+        int at = skip;
+        try (OutputStream os = ex.getResponseBody()) {
+            while (!f.finished(at)) {
+                f.await(at + 1);
+                int n = f.copy(at, buf);
+                if (n <= 0) continue;
+                os.write(buf, 0, n);
+                at += n;
+            }
+        }
+        double sec = (System.nanoTime() - t0) / 1e9;
+        if (sec > 0.02) s.lastMbps = at * 8 / 1e6 / sec;
+    }
+
+    /** Media segments of a playlist with their place in time. Byte-range playlists stay on the plain path. */
+    static java.util.List<SegmentCache.Segment> segmentsOf(String text, String playlistUrl) {
+        java.util.List<SegmentCache.Segment> out = new java.util.ArrayList<>();
+        if (text.contains("#EXT-X-BYTERANGE") || text.contains("#EXT-X-STREAM-INF")) return out;
+        double at = 0, length = 0;
+        for (String raw : text.split("\r?\n")) {
+            String line = raw.trim();
+            if (line.startsWith("#EXTINF:")) {
+                int comma = line.indexOf(',');
+                try {
+                    length = Double.parseDouble(line.substring(8, comma > 8 ? comma : line.length()).trim());
+                } catch (NumberFormatException e) {
+                    length = 6;
+                }
+            } else if (!line.isEmpty() && !line.startsWith("#")) {
+                String abs = resolve(playlistUrl, line);
+                if (abs != null) out.add(new SegmentCache.Segment(abs, at, length));
+                at += length;
+            }
+        }
+        return out;
+    }
+
     String rewritePlaylist(String text, String playlistUrl, Session s) {
+        if (s.segments != null) s.segments.playlist(playlistUrl, segmentsOf(text, playlistUrl));
         String base = "http://127.0.0.1:" + DesktopMain.port + "/h/" + s.id + "/";
         boolean hasMap = text.contains("#EXT-X-MAP");
         StringBuilder out = new StringBuilder(text.length() + 4096);
