@@ -137,9 +137,40 @@ final class BackendResolver {
     /** Gets the best copy ready while the viewer is still on its page. */
     interface Prewarmer {
         void prewarm(StreamSniffer.StreamInfo top, MediaIdentity identity);
+
+        /** 2: this copy can start without waiting for its server, 1: it is being made ready, 0: neither, -1: refused. */
+        default int readiness(StreamSniffer.StreamInfo stream, MediaIdentity identity) {
+            return 0;
+        }
     }
 
     static volatile Prewarmer prewarmer;
+
+    /** Of several copies that are equally good, puts one first that is ready to start. */
+    static void readyFirst(List<StreamSniffer.StreamInfo> queue, MediaIdentity id) {
+        Prewarmer p = prewarmer;
+        if (p == null || queue.size() < 2 || id == null) return;
+        // A link its server already refused is only tried when there is nothing else.
+        for (StreamSniffer.StreamInfo s : new ArrayList<>(queue)) {
+            if (p.readiness(s, id) >= 0) continue;
+            queue.remove(s);
+            queue.add(s);
+        }
+        StreamSniffer.StreamInfo top = queue.get(0), first = top;
+        int best = p.readiness(top, id);
+        for (StreamSniffer.StreamInfo s : queue) {
+            if (best == 2) break;
+            if (s == top || !s.asGoodAs(top, id.requestedLanguage, id.originalLanguage)) continue;
+            int r = p.readiness(s, id);
+            if (r > best) {
+                best = r;
+                first = s;
+            }
+        }
+        if (first == top) return;
+        queue.remove(first);
+        queue.add(0, first);
+    }
 
     private static void report(String name, String result, String reason, int streams, long elapsedMs, boolean prefetch) {
         ProviderListener l = providerListener;
@@ -153,10 +184,12 @@ final class BackendResolver {
     private static final class CachedOutcome {
         final Outcome outcome;
         final long savedAtMs;
+        final boolean thorough; // every server had its chance: searching again would find the same
 
-        CachedOutcome(Outcome outcome, long savedAtMs) {
+        CachedOutcome(Outcome outcome, long savedAtMs, boolean thorough) {
             this.outcome = outcome;
             this.savedAtMs = savedAtMs;
+            this.thorough = thorough;
         }
     }
 
@@ -271,7 +304,7 @@ final class BackendResolver {
             StreamSniffer.StreamInfo best = entry.outcome.streams.get(0);
             MediaIdentity id = entry.outcome.identity;
             boolean completeMatch = best.idealFor(id.requestedLanguage, id.originalLanguage);
-            if (now - entry.savedAtMs > (completeMatch ? PREFETCH_CACHE_TTL_MS : 15000L)) {
+            if (now - entry.savedAtMs > (completeMatch || entry.thorough ? PREFETCH_CACHE_TTL_MS : 15000L)) {
                 resolvedCache.remove(key);
                 return null;
             }
@@ -289,10 +322,10 @@ final class BackendResolver {
         }
     }
 
-    private void putCached(String key, Outcome outcome) {
+    private void putCached(String key, Outcome outcome, boolean thorough) {
         if (key == null || key.isEmpty() || outcome == null || outcome.streams.isEmpty()) return;
         synchronized (resolvedCache) {
-            resolvedCache.put(key, new CachedOutcome(outcome, System.currentTimeMillis()));
+            resolvedCache.put(key, new CachedOutcome(outcome, System.currentTimeMillis(), thorough));
             while (resolvedCache.size() > MAX_CACHED_OUTCOMES) {
                 Iterator<String> it = resolvedCache.keySet().iterator();
                 if (it.hasNext()) { it.next(); it.remove(); }
@@ -321,11 +354,12 @@ final class BackendResolver {
             }
             // Race: prefetch just finished while attaching -> serve cached immediately
             cached = getFreshCached(key);
-            if (cached != null && cached.streams.get(0).idealFor(identity.requestedLanguage, identity.originalLanguage)) {
-                return deliverCached(identity, listener, cached);
-            }
         } else {
             cancelPrefetch();
+        }
+        // 3. The film's page already looked for something better in vain. What is still missing is searched while it plays.
+        if (cached != null && playable(cached.streams, identity)) {
+            return deliverCached(identity, listener, cached);
         }
 
         long id = attemptSeq.incrementAndGet();
@@ -335,6 +369,17 @@ final class BackendResolver {
         activeAttempt = attempt;
         attempt.run();
         return id;
+    }
+
+    /** Good enough to start with when nothing better comes soon: full HD or more, and certain to have the right sound. */
+    private static boolean playable(List<StreamSniffer.StreamInfo> streams, MediaIdentity id) {
+        // Judges the copy that would play. The highest ranked one can be on a server that is slowed down for today.
+        List<StreamSniffer.StreamInfo> queue = StreamSniffer.playbackQueue(streams, id.requestedLanguage, id.originalLanguage);
+        if (queue.isEmpty()) return false;
+        StreamSniffer.StreamInfo top = queue.get(0);
+        return top.containerVerifiedDims && StreamSniffer.meetsFullHdMinimum(top.maxWidth, top.maxHeight)
+            && !StreamSniffer.overHostSpeedCap(top)
+            && top.audioEvidence(id.requestedLanguage, id.originalLanguage) == StreamSniffer.AudioEvidence.CONFIRMED;
     }
 
     private long deliverCached(MediaIdentity identity, Listener listener, Outcome cached) {
@@ -423,6 +468,7 @@ final class BackendResolver {
         int unverified;
         String rememberedId;
         boolean warmHit;
+        boolean ready; // has waited for something better as long as a viewer would
         ScheduledFuture<?> settleTask;
         ScheduledFuture<?> widenTask;
         ScheduledFuture<?> deadlineTask;
@@ -455,7 +501,8 @@ final class BackendResolver {
             if (done.get()) return false;
             this.listener = newListener;
             this.silentPrefetch = false;
-            emitProgress(null);
+            if (ready) SHARED_TIMER.execute(this::complete); // after start() has returned
+            else emitProgress(null);
             return true;
         }
 
@@ -561,6 +608,7 @@ final class BackendResolver {
         }
 
         private synchronized void widenToStage2() {
+            if (silentPrefetch && playable(snapshotRanked())) return;
             if (done.get() || !widened.compareAndSet(false, true)) return;
             if (stage2.isEmpty()) return;
             for (StreamBackend.Provider p : stage2) {
@@ -650,7 +698,34 @@ final class BackendResolver {
             }
         }
 
+        private final List<StreamSniffer.StreamInfo> warmed = new ArrayList<>();
+
+        /** Opens the best match while the search still looks for a better one. */
+        private void warm(StreamSniffer.RankedResult ranked) {
+            Prewarmer p = prewarmer;
+            if (p == null || refresh || warmed.size() >= (silentPrefetch ? 3 : 2) || ranked.streams.isEmpty()) return;
+            List<StreamSniffer.StreamInfo> queue = StreamSniffer.playbackQueue(ranked.streams,
+                identity.requestedLanguage, identity.originalLanguage);
+            if (queue.isEmpty()) return;
+            StreamSniffer.StreamInfo top = queue.get(0);
+            for (StreamSniffer.StreamInfo w : warmed) {
+                if (w.url.equals(top.url) || w.asGoodAs(top, identity.requestedLanguage, identity.originalLanguage)) return;
+            }
+            if (ParallelRangeFetcher.isLoopbackHost(StreamBackend.safeHost(top.url))) return;
+            if (!top.hls && !(top.seekable && TurboCache.supports(top.url))) return;
+            warmed.add(top);
+            p.prewarm(top, identity);
+        }
+
+        /** Leaves out what turned out to be refused while it was made ready. */
+        private void dropRefused() {
+            Prewarmer p = prewarmer;
+            if (p == null) return;
+            for (StreamSniffer.StreamInfo w : warmed) if (p.readiness(w, identity) < 0) health.markUrlDead(w.url);
+        }
+
         private void evaluateResults() {
+            dropRefused();
             int remaining = inFlight.get();
             StreamSniffer.RankedResult ranked = snapshotRanked();
             recheckUhd(ranked);
@@ -662,23 +737,37 @@ final class BackendResolver {
             emitProgress(null);
 
             if (hasIdealMatch(ranked)) {
+                warm(ranked);
                 if (remaining == 0) complete();
                 else scheduleSettle(ranked.streams.size() > 1 ? fastSettleMs : Math.min(450L, upgradeWaitMs));
                 return;
             }
             if (remaining == 0) {
-                if (!widened.get() && !stage2.isEmpty()) widenToStage2();
+                if (!widened.get() && !stage2.isEmpty() && !(silentPrefetch && playable(ranked))) widenToStage2();
                 else if (!recheckingUhd) complete();
                 return;
             }
-            if (!ranked.streams.isEmpty() && ranked.streams.get(0).containerVerifiedDims
-                    && StreamSniffer.meetsFullHdMinimum(ranked.streams.get(0).maxWidth, ranked.streams.get(0).maxHeight)
-                    && !StreamSniffer.overHostSpeedCap(ranked.streams.get(0))
-                    && ranked.streams.get(0).canPrepare(identity.requestedLanguage, identity.originalLanguage)
-                    && ranked.topEvidence == StreamSniffer.AudioEvidence.CONFIRMED) {
+            if (playable(ranked)) {
+                warm(ranked);
                 long elapsed = System.currentTimeMillis() - startedAtMs;
                 scheduleSettle(Math.max(fastSettleMs, Math.min(upgradeWaitMs, Math.max(fastSettleMs, MAX_UPGRADE_WALL_MS - elapsed))));
             }
+        }
+
+        private boolean playable(StreamSniffer.RankedResult ranked) {
+            return BackendResolver.playable(ranked.streams, identity);
+        }
+
+        /** Time is up for a better match. Nobody waits yet on the film's page, so there the search goes on. */
+        private synchronized void settled() {
+            if (done.get()) return;
+            dropRefused();
+            if (!silentPrefetch) {
+                complete();
+                return;
+            }
+            ready = true;
+            putCached(cacheKey, outcome(snapshotRanked()), false); // for a viewer who leaves the page and comes back
         }
 
         private boolean hasIdealMatch(StreamSniffer.RankedResult ranked) {
@@ -693,7 +782,7 @@ final class BackendResolver {
                 if (left <= delayMs) return;
                 settleTask.cancel(false);
             }
-            settleTask = SHARED_TIMER.schedule(this::complete, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
+            settleTask = SHARED_TIMER.schedule(this::settled, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
         }
 
         private StreamSniffer.RankedResult snapshotRanked() {
@@ -749,34 +838,23 @@ final class BackendResolver {
         synchronized void complete() {
             if (!done.compareAndSet(false, true)) return;
             StreamSniffer.RankedResult ranked = snapshotRanked();
-            List<StreamSniffer.SubtitleTrack> subs = new ArrayList<>(collectedSubs);
-            long elapsed = System.currentTimeMillis() - startedAtMs;
+            boolean thorough = silentPrefetch || inFlight.get() == 0;
             if (ranked.streams.isEmpty()) {
+                long elapsed = System.currentTimeMillis() - startedAtMs;
                 for (String name : runningNames) report(name, "no answer", "", 0, elapsed, silentPrefetch);
             }
             cancelTasks();
-            Outcome outcome = new Outcome(
-                attemptId,
-                identity,
-                ranked.streams,
-                subs,
-                ranked.languageFallback,
-                ranked.topEvidence,
-                ranked.availableLanguages,
-                elapsed,
-                warmHit, searchDetails(), completedProviders
-            );
+            Outcome outcome = outcome(ranked);
             if (!StreamSniffer.playbackQueue(ranked.streams, identity.requestedLanguage, identity.originalLanguage).isEmpty()) {
-                putCached(cacheKey, outcome);
+                putCached(cacheKey, outcome, thorough);
                 // Proactively pre-warm HEAD (0..768 KB) + TAIL (EOF-256 KB MKV Cues) in RAM when prefetch completes
                 // so pressing Play starts 4K playback with 0 serial startup network round trips!
                 if (silentPrefetch) {
                     StreamSniffer.StreamInfo top = ranked.streams.get(0);
-                    if (top != null && top.seekable && ParallelRangeFetcher.shouldAccelerateUrl(top.url, -1L)
+                    warm(ranked);
+                    if (prewarmer == null && top.seekable && ParallelRangeFetcher.shouldAccelerateUrl(top.url, -1L)
                             && !ParallelRangeFetcher.isLoopbackHost(StreamBackend.safeHost(top.url))) {
-                        Prewarmer p = prewarmer;
-                        if (p != null) p.prewarm(top, identity);
-                        else ParallelRangeFetcher.prewarm(top.url, top.headers);
+                        ParallelRangeFetcher.prewarm(top.url, top.headers);
                     }
                 }
             }
@@ -787,6 +865,12 @@ final class BackendResolver {
             if (l != null && !silentPrefetch) {
                 l.onComplete(outcome);
             }
+        }
+
+        private Outcome outcome(StreamSniffer.RankedResult ranked) {
+            return new Outcome(attemptId, identity, ranked.streams, new ArrayList<>(collectedSubs), ranked.languageFallback,
+                ranked.topEvidence, ranked.availableLanguages, System.currentTimeMillis() - startedAtMs, warmHit,
+                searchDetails(), completedProviders);
         }
 
         void cancel() {

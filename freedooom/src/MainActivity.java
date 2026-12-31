@@ -155,7 +155,19 @@ public class MainActivity extends Activity {
         providerHealth.loadRemembered(progress.getString("rememberedBackends", ""));
         providerHealth.loadManualAudio(progress.getString("manualAudioOverrides", ""));
         Films.init(this);
-        BackendResolver.prewarmer = (top, identity) -> Films.get().prepare(top.url, top.headers, 0);
+        BackendResolver.prewarmer = new BackendResolver.Prewarmer() {
+            @Override public void prewarm(StreamSniffer.StreamInfo top, MediaIdentity identity) {
+                if (top.hls) Films.openHls(top.url, top.headers);
+                // There is room for one film. While one plays, the next has to wait.
+                else if (!top.dash && nativePlayer == null) Films.get().prepare(top.url, top.headers, savedSeconds(identity.progressKey()));
+            }
+
+            @Override public int readiness(StreamSniffer.StreamInfo s, MediaIdentity identity) {
+                if (!s.hls && !s.dash && Films.get().refused(s.url)) return -1;
+                TurboFile f = s.hls || s.dash ? null : Films.get().peek(s.url);
+                return f == null ? 0 : f.ready(savedSeconds(identity.progressKey())) ? 2 : 1;
+            }
+        };
         ParallelRangeFetcher.loadHostSpeeds(progress.getString("hostConnMbps", ""));
         // A language only counts as available when this device can decode one of its tracks.
         StreamSniffer.setAudioDecoderSupport(DeviceAudioDecoders::canDecode);
@@ -879,6 +891,16 @@ public class MainActivity extends Activity {
         return manualLanguage == null ? preferredLanguage : manualLanguage;
     }
 
+    /** Where the viewer left this film, or 0. */
+    private double savedSeconds(String key) {
+        try {
+            org.json.JSONObject saved = new org.json.JSONObject(progress.getString("positions", "{}")).optJSONObject(key);
+            return saved == null ? 0 : saved.optDouble("seconds", 0);
+        } catch (org.json.JSONException e) {
+            return 0;
+        }
+    }
+
     private void handleBackendOutcome(BackendResolver.Outcome outcome, boolean extended) {
         hideResolverOverlay();
         backendPickedElapsedMs = SystemClock.uptimeMillis();
@@ -909,6 +931,7 @@ public class MainActivity extends Activity {
             returnToLibraryWithAlternatives(reason, outcome.availableLanguages, false);
             return;
         }
+        BackendResolver.readyFirst(queue, outcome.identity);
         sniffedStreams.clear();
         sniffedStreams.addAll(queue);
         sniffedSubs.clear();
@@ -1647,6 +1670,10 @@ public class MainActivity extends Activity {
         if (backendResolver != null && currentIdentity != null) backendResolver.invalidateCache(currentIdentity);
         teardownNativeOnly();
         failoverToNextCompatibleOrDialog();
+    }
+
+    boolean hasAnotherStream(NativePlayer source) {
+        return source == nativePlayer && sniffedNativeActive && findNextCompatibleStreamIndex() >= 0;
     }
 
     /**

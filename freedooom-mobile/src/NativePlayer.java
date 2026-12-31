@@ -399,9 +399,16 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
             extractors.setMatroskaExtractorFlags(MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES);
         }
         DataSource.Factory accelerated = new ParallelRangeDataSource.Factory(
-            http, headers, parallelWorkers, (mbps, workers, parallel) -> {
-                lastParallelMbps = mbps;
-                lastParallelWorkers = parallel ? workers : 1;
+            http, headers, parallelWorkers,
+            movie.optBoolean("hls", false) || movie.optBoolean("dash", false) ? null : streamUrl, new ParallelRangeDataSource.SpeedObserver() {
+                @Override public void onSample(double mbps, int workers, boolean parallel) {
+                    lastParallelMbps = mbps;
+                    lastParallelWorkers = parallel ? workers : 1;
+                }
+
+                @Override public void onBytes() {
+                    heardAt = SystemClock.uptimeMillis();
+                }
             });
         engine = new ExoPlayer.Builder(activity, renderersFactory)
             .setLoadControl(loadControl)
@@ -470,6 +477,8 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
             Films.get().prepare(movie.optString("stream"), headers, resume / 1000.0);
         }
         engine.setMediaItem(itemBuilder.build(), streamSeekable ? resume : 0L);
+        heardAt = SystemClock.uptimeMillis();
+        postDelayed(watchOpening, 5000L);
         if (initialNotice != null && !initialNotice.isEmpty()) {
             reportedAudioNotice = true;
             showNotice(initialNotice, 8000L);
@@ -687,6 +696,7 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
         removeCallbacks(rejectInvalidInput);
         save(true);
         removeCallbacks(timeout);
+        removeCallbacks(watchOpening);
         removeCallbacks(tick);
         removeCallbacks(hideBanner);
         removeCallbacks(nextCountdownStep);
@@ -737,6 +747,24 @@ final class NativePlayer extends FrameLayout implements Player.Listener {
         reportProblem(error.getErrorCodeName(), error);
         post(() -> activity.nativeError(this, error.errorCode));
     }
+
+    private volatile long heardAt; // when the server last sent something
+    private final Runnable watchOpening = new Runnable() {
+        /** A server that sends nothing at all while the film opens is not worth ten seconds when there is another one. */
+        @Override public void run() {
+            if (released || rendered) return;
+            TurboFile film = film();
+            long silent = SystemClock.uptimeMillis() - heardAt;
+            if (film != null) silent = Math.min(silent, System.currentTimeMillis() - film.lastBytesMs());
+            if (engine.getPlaybackState() != Player.STATE_BUFFERING || silent < 4500L || !activity.hasAnotherStream(NativePlayer.this)) {
+                postDelayed(this, 500L);
+                return;
+            }
+            Log.w(TAG, "Nothing from the server for " + silent + "ms -> next one");
+            reportProblem("Server did not answer", null);
+            activity.nativeStalled(NativePlayer.this, false);
+        }
+    };
 
     private int slowWaits;
     private boolean slowServerNoticed;

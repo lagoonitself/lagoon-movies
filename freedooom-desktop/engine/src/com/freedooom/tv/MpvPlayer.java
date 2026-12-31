@@ -93,6 +93,7 @@ final class MpvPlayer {
     private String sid = "";
     private double sentDuration;
     private int readAhead;
+    private long openingMs;
     private int slowWaits;
     private boolean slowNoticed;
 
@@ -140,7 +141,7 @@ final class MpvPlayer {
 
     void start() {
         StreamProxy proxy = activity.proxy();
-        String playUrl = proxy.register(streamUrl, headers, hls, dash);
+        String playUrl = proxy.register(streamUrl, headers, hls, dash, resumeMs / 1000.0);
         sid = StreamProxy.sidOf(playUrl);
         if (resumeMs > 1000L && !hls && !dash) proxy.prepare(streamUrl, headers, resumeMs / 1000.0);
         String targetLang = !savedManualAudio.isEmpty() ? savedManualAudio
@@ -247,6 +248,7 @@ final class MpvPlayer {
         if (t.containsKey("hwdec")) hwdec = MiniJson.str(t, "hwdec");
         if (t.containsKey("vcodec")) vcodec = MiniJson.str(t, "vcodec");
         if (!wasLoaded && loaded) {
+            activity.proxy().opened(sid);
             DesktopMain.log("Player " + session + " loaded: seekable=" + seekable + " dur=" + Math.round(durSec) + "s");
         }
         List<Object> tl = MiniJson.asArray(t.get("tracks"));
@@ -372,6 +374,7 @@ final class MpvPlayer {
                 }
             }
             watchBuffering();
+            if (!loaded || currentPositionMs() < resumeMs + 20_000L) watchOpening();
         } else {
             slowWaits = 0;
             if (seekInProgress && s == STATE_READY) logSeekReady("Seek ready");
@@ -401,6 +404,28 @@ final class MpvPlayer {
                 startNextEpisodeCountdown(6);
             }
         }
+    }
+
+    /** From here on a film that is not open, or stops right after it began, is compared with the next server, which is made ready beside it. */
+    private void watchOpening() {
+        openingMs = DesktopController.uptimeMillis();
+        watchOpening(700L);
+    }
+
+    private void watchOpening(long in) {
+        long started = openingMs;
+        activity.main.schedule(() -> activity.post(() -> {
+            if (released || errorSent || playbackState != STATE_BUFFERING || seekInProgress || started != openingMs) return;
+            long ms = DesktopController.uptimeMillis() - openingMs, silent = activity.proxy().silentMs(sid);
+            if ((ms >= 1500L || activity.proxy().refused(streamUrl)) && activity.slowOpening(this, ms, silent)) return;
+            if (!loaded && ms >= 5000L && silent >= 4500L && activity.hasAnotherStream(this)) {
+                DesktopMain.log("Player " + session + " got nothing from the server -> next one");
+                reportProblem("Server did not answer");
+                activity.nativeStalled(this, false);
+                return;
+            }
+            if (ms < 30_000L) watchOpening(200L);
+        }), in, TimeUnit.MILLISECONDS);
     }
 
     /** Ten seconds without a picture is a dead server, unless the data is still coming in. */

@@ -602,6 +602,10 @@ final class TurboFile implements Closeable {
         return System.nanoTime() - lastArrivalNs < 4_000_000_000L;
     }
 
+    long lastBytesMs() {
+        return System.currentTimeMillis() - (System.nanoTime() - lastArrivalNs) / 1_000_000L;
+    }
+
     int activeConnections() {
         synchronized (lock) {
             return spans.size();
@@ -683,7 +687,9 @@ final class TurboFile implements Closeable {
             for (int i = hints.size() - 1; i >= 0; i--) if (hints.get(i)[0] == start) hints.remove(i);
             hints.add(0, new long[] { start, end });
             while (hints.size() > 3) {
-                long[] stale = hints.remove(hints.size() - 1);
+                int done = hints.size() - 1;
+                while (done > 0 && storedUntilLocked(hints.get(done)[0], hints.get(done)[1]) < hints.get(done)[1]) done--;
+                long[] stale = hints.remove(done > 0 ? done : hints.size() - 1); // the oldest that is complete, or the oldest
                 for (Span s : spans) {
                     if (s.start >= stale[0] && s.end <= stale[1] && !wantedLocked(s.pos)) s.abort();
                 }

@@ -18,6 +18,9 @@ import java.util.Map;
 final class ParallelRangeDataSource extends BaseDataSource {
     interface SpeedObserver {
         void onSample(double mbps, int workers, boolean parallel);
+
+        /** Something arrived, by whichever way. */
+        void onBytes();
     }
 
     static final class Factory implements DataSource.Factory {
@@ -25,9 +28,12 @@ final class ParallelRangeDataSource extends BaseDataSource {
         private final Map<String, String> defaultHeaders;
         private final int maxWorkers;
         private final SpeedObserver observer;
+        private final String film;
 
+        /** {@code film}: the one address that goes through the film store, null for playlists. Their many small files would push each other out. */
         Factory(DataSource.Factory fallbackFactory, Map<String, String> defaultHeaders,
-                int maxWorkers, SpeedObserver observer) {
+                int maxWorkers, String film, SpeedObserver observer) {
+            this.film = film;
             this.fallbackFactory = fallbackFactory;
             this.defaultHeaders = defaultHeaders != null
                 ? new LinkedHashMap<>(defaultHeaders) : Collections.emptyMap();
@@ -37,7 +43,7 @@ final class ParallelRangeDataSource extends BaseDataSource {
 
         @Override public DataSource createDataSource() {
             return new ParallelRangeDataSource(
-                fallbackFactory.createDataSource(), defaultHeaders, maxWorkers, observer);
+                fallbackFactory.createDataSource(), defaultHeaders, maxWorkers, film, observer);
         }
     }
 
@@ -45,6 +51,8 @@ final class ParallelRangeDataSource extends BaseDataSource {
     private final Map<String, String> defaultHeaders;
     private final int maxWorkers;
     private final SpeedObserver observer;
+
+    private final String filmUrl;
 
     private ParallelRangeFetcher fetcher;
     private TurboFile film;
@@ -61,8 +69,9 @@ final class ParallelRangeDataSource extends BaseDataSource {
     private long fallbackWindowNs;
 
     private ParallelRangeDataSource(DataSource fallback, Map<String, String> defaultHeaders,
-                                    int maxWorkers, SpeedObserver observer) {
+                                    int maxWorkers, String filmUrl, SpeedObserver observer) {
         super(true);
+        this.filmUrl = filmUrl;
         this.fallback = fallback;
         this.defaultHeaders = defaultHeaders;
         this.maxWorkers = maxWorkers;
@@ -113,6 +122,7 @@ final class ParallelRangeDataSource extends BaseDataSource {
 
     /** Reads through the shared film store. -1 when this server cannot do that; the older path then takes over. */
     private long openFilm(String url, Map<String, String> headers, DataSpec dataSpec, long reqLen) throws IOException {
+        if (!url.equals(filmUrl)) return -1L;
         TurboFile f;
         try {
             f = Films.get().get(url, headers);
@@ -134,6 +144,12 @@ final class ParallelRangeDataSource extends BaseDataSource {
     }
 
     @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+        int n = receive(buffer, offset, length);
+        if (n > 0 && observer != null) observer.onBytes();
+        return n;
+    }
+
+    private int receive(byte[] buffer, int offset, int length) throws IOException {
         if (reader != null) {
             if (remaining <= 0L) return C.RESULT_END_OF_INPUT;
             int n = reader.read(buffer, offset, (int) Math.min(length, remaining));

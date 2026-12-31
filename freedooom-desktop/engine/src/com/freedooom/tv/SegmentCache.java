@@ -20,8 +20,9 @@ import java.util.concurrent.Executors;
 final class SegmentCache {
     private static final int PARALLEL = 6;
     private static final double AHEAD_SEC = 120;
-    private static final long MAX_BYTES = 256L * 1024 * 1024;
+    private static final long MAX_BYTES = 128L * 1024 * 1024; // the engine has 384 MB for everything
     private static final int MAX_SEGMENT = 96 * 1024 * 1024;
+    static final int LOOK_BYTES = 384 * 1024; // enough to recognise what a rendition holds
 
     private static final ExecutorService POOL = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "lagoon-segment");
@@ -55,6 +56,7 @@ final class SegmentCache {
         private boolean wanted;     // the player waits for this one
         private boolean ranges, trying;
         private boolean held;       // not started yet: the segment before it is still coming
+        private int limit = Integer.MAX_VALUE; // stop here until somebody reads on: a rendition the player only looks at
         private final SegmentCache owner;
         private final double seconds;
         private List<Part> parts;   // later stretches that other connections bring
@@ -70,6 +72,10 @@ final class SegmentCache {
         /** Waits for the first bytes (or the end), up to {@code want}; returns how many there are. */
         synchronized int await(int want) throws IOException {
             long deadline = System.currentTimeMillis() + 30_000L;
+            if (limit != Integer.MAX_VALUE && want + LOOK_BYTES > limit) {
+                limit = want + LOOK_BYTES;
+                notifyAll();
+            }
             while (size < want && !done && error == null) {
                 if (held) deadline = System.currentTimeMillis() + 30_000L;
                 long left = deadline - System.currentTimeMillis();
@@ -93,6 +99,26 @@ final class SegmentCache {
 
         synchronized boolean held() { return held; }
 
+        private synchronized void whole() {
+            limit = Integer.MAX_VALUE;
+            notifyAll();
+        }
+
+        private synchronized void waitAtLimit() throws IOException {
+            while (size >= limit && !cancelled) {
+                try {
+                    wait(1000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted");
+                }
+            }
+        }
+
+        private synchronized boolean partial() { return !done && error == null && limit != Integer.MAX_VALUE; }
+
+        private synchronized boolean looked() { return done || error == null && size >= LOOK_BYTES; }
+
         /** The player is done with it, or left. */
         void release() { readers.decrementAndGet(); }
 
@@ -107,7 +133,7 @@ final class SegmentCache {
         private void hurry(Map<String, String> headers) {
             synchronized (this) {
                 wanted = true;
-                if (done || error != null || parts != null || !ranges || trying || owner.splitting == NO) return;
+                if (done || error != null || parts != null || !ranges || trying || owner.splitting == NO || limit != Integer.MAX_VALUE) return;
                 if (owner.splitting == YES) {
                     split(headers);
                     return;
@@ -303,6 +329,8 @@ final class SegmentCache {
                         int sinceSize = size;
                         for (int n; size < border() && (n = in.read(b)) >= 0;) {
                             if (n > 0) append(b, n);
+                            owner.lastBytesMs = System.currentTimeMillis();
+                            waitAtLimit();
                             long ns = System.nanoTime() - since;
                             if (ns < 400_000_000L) continue;
                             if (border() == Integer.MAX_VALUE) owner.bestAlone = Math.max(owner.bestAlone, (size - sinceSize) * 1e9 / ns);
@@ -371,6 +399,7 @@ final class SegmentCache {
     private int jumpingTo = -1;   // segment the player was just sent to
     private String pointedAt;     // segment loaded only because the viewer pointed there
     private boolean closed;
+    private boolean opening = true; // the player looks into every rendition before it plays one
     private volatile long lastBytesMs = System.currentTimeMillis();
 
     SegmentCache(Map<String, String> headers) {
@@ -381,6 +410,53 @@ final class SegmentCache {
         if (segments.isEmpty()) return;
         playlists.put(url, segments);
         for (Segment s : segments) listOf.put(s.url, url);
+    }
+
+    /** Starts a segment the player will want while it opens the film. {@code whole}: it is going to play this one. */
+    synchronized void warm(String url, boolean whole) {
+        if (closed || !opening || !listOf.containsKey(url)) return;
+        Fetch f = fetches.get(url);
+        if (f == null) {
+            f = new Fetch(url, this);
+            if (!whole) f.limit = LOOK_BYTES;
+            fetches.put(url, f);
+            launch(f);
+        } else if (whole) {
+            f.whole();
+        }
+    }
+
+    /** Whether everything the player looks at while it opens the film has begun to arrive. */
+    synchronized boolean looked() {
+        for (Fetch f : fetches.values()) if (!f.looked()) return false;
+        return !fetches.isEmpty();
+    }
+
+    /** The segment that plays at this moment of a playlist, or null. */
+    synchronized String at(String playlist, double seconds) {
+        List<Segment> segments = playlists.get(playlist);
+        if (segments != null) for (Segment s : segments) if (seconds < s.start + s.length) return s.url;
+        return null;
+    }
+
+    /** The player has chosen what to play. Drops what it only looked at. */
+    synchronized void opened() {
+        opening = false;
+        for (Iterator<Map.Entry<String, Fetch>> it = fetches.entrySet().iterator(); it.hasNext();) {
+            Fetch f = it.next().getValue();
+            if (!f.partial()) continue;
+            if (f.readers.get() > 0) {
+                f.whole();
+            } else {
+                f.cancel();
+                it.remove();
+            }
+        }
+        ahead();
+    }
+
+    long lastBytesMs() {
+        return lastBytesMs;
     }
 
     synchronized boolean knows(String url) {
@@ -394,10 +470,11 @@ final class SegmentCache {
             if (list != null) {
                 List<Segment> segments = playlists.get(list);
                 int at = indexOf(segments, url);
+                if (opening && at > 1) opened(); // opening never goes further than the second one
                 Fetch before = at > 0 ? fetches.get(segments.get(at - 1).url) : null;
                 // The player opens the next segment while it still reads this one. On a slow line that halves the speed of
                 // the one it needs first, so the next one waits its turn.
-                if (mayHold && splitting != YES && before != null && before.running() && before.readers.get() > 0 && jumpingTo != at
+                if (mayHold && !opening && splitting != YES && before != null && before.running() && before.readers.get() > 0 && jumpingTo != at
                         && (fetches.get(url) == null || fetches.get(url).held())) {
                     Fetch f = fetches.get(url) != null ? fetches.get(url) : new Fetch(url, this);
                     f.held = true;
@@ -415,6 +492,7 @@ final class SegmentCache {
             }
             Fetch f = start(url);
             f.readers.incrementAndGet();
+            if (!opening) f.whole();
             f.hurry(headers);
             ahead();
             return f;
@@ -481,6 +559,11 @@ final class SegmentCache {
             fresh.notifyAll();
         }
         if (fresh != f) fetches.put(url, fresh);
+        launch(fresh);
+        return fresh;
+    }
+
+    private void launch(Fetch fresh) {
         POOL.execute(() -> {
             fresh.run(headers);
             lastBytesMs = System.currentTimeMillis();
@@ -488,12 +571,11 @@ final class SegmentCache {
                 ahead(); // a connection is free again
             }
         });
-        return fresh;
     }
 
     private void ahead() {
         List<Segment> segments = playlists.get(current);
-        if (segments == null || closed) return;
+        if (segments == null || closed || opening) return;
         int running = 0, front = position;
         long bytes = 0;
         for (Fetch f : fetches.values()) {

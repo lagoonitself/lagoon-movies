@@ -638,6 +638,17 @@ final class StreamSniffer {
                 && audioEvidence(preferred,original) != AudioEvidence.MISMATCH;
         }
 
+        /** Same language, picture size, seeking and channels: a viewer cannot tell the two apart. */
+        boolean asGoodAs(StreamInfo o, String preferred, String original) {
+            String wanted = canonicalLanguage("Original".equalsIgnoreCase(preferred) ? original : preferred);
+            AudioTrack mine = audioTracks.get(wanted), theirs = o.audioTracks.get(wanted);
+            return score(preferred, original) / 10_000 == o.score(preferred, original) / 10_000
+                && audioEvidence(preferred, original) == o.audioEvidence(preferred, original)
+                && muffledAudio(preferred, original) == o.muffledAudio(preferred, original)
+                && (theirs == null ? 0 : theirs.channels) <= (mine == null ? 0 : mine.channels)
+                && containerVerifiedDims == o.containerVerifiedDims && !overHostSpeedCap(this);
+        }
+
         boolean muffledAudio(String preferred, String original) {
             AudioTrack track = audioTracks.get(canonicalLanguage("Original".equalsIgnoreCase(preferred) ? original : preferred));
             return track != null && track.muffled;

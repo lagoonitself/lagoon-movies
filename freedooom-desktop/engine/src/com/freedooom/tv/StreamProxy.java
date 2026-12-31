@@ -40,8 +40,16 @@ final class StreamProxy {
         volatile long totalLen = -1L;
         volatile double lastMbps;
         volatile int lastWorkers;
+        volatile long startedMs; // when the player got it
+        final long preparedMs = System.currentTimeMillis();
         volatile String segmentType; // of segments that could be passed on as they are
         final SegmentCache segments;
+        /** Playlists and keys fetched ahead of the player, by address. */
+        final Map<String, java.util.concurrent.Future<Small>> small = new ConcurrentHashMap<>();
+        volatile long smallMs;
+        volatile boolean smallFailed;
+        /** Per stream, so that a dead server does not take the connections of the next one. */
+        final java.util.concurrent.Semaphore smallAtOnce = new java.util.concurrent.Semaphore(12);
         volatile TurboFile film;
         final java.util.List<StreamSniffer.StreamInfo> copies = new java.util.concurrent.CopyOnWriteArrayList<>();
 
@@ -54,17 +62,225 @@ final class StreamProxy {
         }
     }
 
+    /** A small file, complete in memory. */
+    private static final class Small {
+        final byte[] body;
+        final String type, url, text; // text only for playlists
+
+        Small(byte[] body, String type, String url) {
+            this.body = body;
+            this.type = type;
+            this.url = url;
+            String t = new String(body, 0, Math.min(body.length, 64), StandardCharsets.UTF_8).replace("\ufeff", "").stripLeading();
+            this.text = t.startsWith("#EXTM3U") ? new String(body, StandardCharsets.UTF_8).replace("\ufeff", "").stripLeading() : null;
+        }
+    }
+
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
-    private volatile TurboCache films = new TurboCache(null, 0L, 192, new TurboFile.Tuning());
+    private static final int MAX_SMALL = 8 * 1024 * 1024;
+    private static final long PREPARED_MS = 3 * 60 * 1000L;
+    /** Opening one film takes about forty small files. One after another that is eight seconds, together less than one. */
+    private static final java.util.concurrent.ExecutorService SMALL_POOL =
+        java.util.concurrent.Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "lagoon-hls-open");
+            t.setDaemon(true);
+            return t;
+        });
+    /** Streams opened before a player asks for them, by address. The newest is last. */
+    private final LinkedHashMap<String, Session> prepared = new LinkedHashMap<>();
+    private static final int MAX_PREPARED = 3;
+    /** For each of three films, on a computer without room on its disk. With the segments below, the engine has 384 MB. */
+    private static final int MEMORY_MB = 36;
+    private volatile TurboCache films = new TurboCache(null, 0L, MEMORY_MB, new TurboFile.Tuning());
 
     /** Keeps films on disk instead of in memory, so the whole film can be ahead of the player. */
     void useDisk(java.io.File dir) {
-        films = new TurboCache(dir, 6L * 1024 * 1024 * 1024, 192, new TurboFile.Tuning());
+        films = new TurboCache(dir, 6L * 1024 * 1024 * 1024, MEMORY_MB, new TurboFile.Tuning());
     }
 
     /** Opens a film the viewer is looking at, up to the point where it would start. */
     void prepare(String url, Map<String, String> headers, double resumeSec) {
         films.prepare(url, headers, resumeSec);
+    }
+
+    /** The same for a playlist: fetches everything the player will ask for while it opens it. */
+    synchronized void prepareHls(String url, Map<String, String> headers, double resumeSec) {
+        Session s = prepared.get(url);
+        if (s != null && System.currentTimeMillis() - s.preparedMs < PREPARED_MS) return;
+        if (s != null) prepared.remove(url).segments.close();
+        while (prepared.size() >= MAX_PREPARED) {
+            java.util.Iterator<Session> oldest = prepared.values().iterator();
+            oldest.next().segments.close();
+            oldest.remove();
+        }
+        s = newSession(url, headers, true);
+        prepared.put(url, s);
+        openAhead(s, resumeSec);
+    }
+
+    /** Whether a player could open this prepared stream now without waiting for its server. */
+    synchronized boolean openable(String url, boolean hls, double resumeSec) {
+        if (hls) {
+            Session s = prepared.get(url);
+            return s != null && openable(s);
+        }
+        TurboFile f = films.peek(url);
+        return f != null && f.indexed && (f.index != null ? f.ready(resumeSec) : f.has(0, 1024 * 1024));
+    }
+
+    boolean refused(String url) {
+        return films.refused(url);
+    }
+
+    synchronized boolean preparing(String url, boolean hls) {
+        Session s = hls ? prepared.get(url) : null;
+        return hls ? s != null && !s.smallFailed : films.peek(url) != null;
+    }
+
+    /** The same for the stream a player is opening. */
+    boolean openable(String sid, double resumeSec) {
+        Session s = sessions.get(sid);
+        if (s == null) return false;
+        return s.segments != null ? openable(s) : openable(s.url, false, resumeSec);
+    }
+
+    private static boolean openable(Session s) {
+        if (s.smallFailed || s.small.isEmpty()) return false;
+        for (java.util.concurrent.Future<Small> f : s.small.values()) if (!f.isDone()) return false;
+        return s.segments.looked();
+    }
+
+    synchronized void dropPrepared() {
+        for (Session s : prepared.values()) s.segments.close();
+        prepared.clear();
+    }
+
+    private synchronized Session takePrepared(String url) {
+        Session s = prepared.remove(url);
+        if (s == null || System.currentTimeMillis() - s.preparedMs < PREPARED_MS) return s;
+        s.segments.close();
+        return null;
+    }
+
+    private static Session newSession(String url, Map<String, String> headers, boolean playlist) {
+        byte[] raw = new byte[12];
+        RNG.nextBytes(raw);
+        Map<String, String> h = new LinkedHashMap<>();
+        if (headers != null) {
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null && !e.getValue().isEmpty()) h.put(e.getKey(), e.getValue());
+            }
+        }
+        return new Session(Base64.getUrlEncoder().withoutPadding().encodeToString(raw), url, h, playlist);
+    }
+
+    /** Fetches the playlist, then every rendition's playlist at once, then the beginning of each rendition. */
+    private void openAhead(Session s, double resumeSec) {
+        fetchSmall(s, s.url, main -> {
+            if (main.text == null) return;
+            if (!main.text.contains("#EXT-X-STREAM-INF")) {
+                beginningOf(s, main, true, resumeSec);
+                return;
+            }
+            HlsMaster master = HlsMaster.parse(main.text);
+            for (String ref : master.all) {
+                String abs = resolve(main.url, ref);
+                boolean plays = master.likely.contains(ref);
+                if (abs != null) fetchSmall(s, abs, list -> beginningOf(s, list, plays, resumeSec));
+            }
+        });
+    }
+
+    private void beginningOf(Session s, Small list, boolean plays, double resumeSec) {
+        if (list.text == null) return;
+        for (String raw : list.text.split("\r?\n")) {
+            String line = raw.trim();
+            if (line.startsWith("#EXTINF")) break; // later keys are fetched when their time comes
+            if (!line.startsWith("#EXT-X-KEY") && !line.startsWith("#EXT-X-MAP")) continue;
+            Matcher m = URI_ATTR.matcher(line);
+            String abs = m.find() && !m.group(1).startsWith("data:") && !m.group(1).startsWith("skd:") ? resolve(list.url, m.group(1)) : null;
+            if (abs != null && !line.contains("BYTERANGE")) fetchSmall(s, abs, x -> {});
+        }
+        java.util.List<SegmentCache.Segment> segments = segmentsOf(list.text, list.url);
+        if (segments.isEmpty()) return;
+        s.segments.playlist(list.url, segments);
+        // The player looks at the first two pieces of each rendition, then goes to where the viewer left off.
+        s.segments.warm(segments.get(0).url, plays && resumeSec < 1);
+        if (segments.size() > 1) s.segments.warm(segments.get(1).url, false);
+        String there = plays && resumeSec >= 1 ? s.segments.at(list.url, resumeSec) : null;
+        if (there != null) s.segments.warm(there, true);
+    }
+
+    private void fetchSmall(Session s, String url, java.util.function.Consumer<Small> then) {
+        java.util.concurrent.FutureTask<Small> task = new java.util.concurrent.FutureTask<>(() -> {
+            HttpURLConnection c = open(url, s.headers, null);
+            int code = c.getResponseCode();
+            if (code != 200) {
+                c.disconnect();
+                throw new IOException("HTTP " + code);
+            }
+            try (InputStream in = c.getInputStream()) {
+                Small small = new Small(DesktopMain.readAll(in, MAX_SMALL), c.getContentType() == null ? "" : c.getContentType(), c.getURL().toString());
+                s.smallMs = System.currentTimeMillis();
+                return small;
+            }
+        });
+        if (s.small.putIfAbsent(url, task) != null) return;
+        SMALL_POOL.execute(() -> {
+            s.smallAtOnce.acquireUninterruptibly();
+            try {
+                task.run();
+            } finally {
+                s.smallAtOnce.release();
+            }
+            try {
+                then.accept(task.get());
+            } catch (Exception e) {
+                s.smallFailed = true;
+                s.small.remove(url, task); // the player's own request tries again
+            }
+        });
+    }
+
+    /** Answers with a file that was fetched ahead. False when there is none and the plain path has to. */
+    private boolean serveSmall(HttpExchange ex, Session s, String target) throws IOException {
+        java.util.concurrent.Future<Small> f = s.small.get(target);
+        if (f == null) return false;
+        Small small;
+        try {
+            small = f.get(READ_TIMEOUT_MS + CONNECT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            s.small.remove(target, f);
+            return false;
+        }
+        if (small.text == null) {
+            if (StreamSniffer.findDisguisedMediaOffset(small.body, small.body.length) > 0 || small.type.startsWith("image/")) return false;
+            sendBytes(ex, small.body, small.type);
+            return true;
+        }
+        // A live playlist changes, so only its first answer comes from here.
+        if (!small.text.contains("#EXT-X-STREAM-INF") && !small.text.contains("#EXT-X-ENDLIST")) s.small.remove(target, f);
+        byte[] out = rewritePlaylist(small.text, small.url, s).getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Cache-Control", "no-store");
+        sendBytes(ex, out, "application/vnd.apple.mpegurl");
+        return true;
+    }
+
+    /** The player has the film open and has chosen its picture and sound. */
+    void opened(String sid) {
+        Session s = sessions.get(sid);
+        if (s != null && s.segments != null) s.segments.opened();
+    }
+
+    /** Milliseconds since the server last sent anything, -1 when that is not known. */
+    long silentMs(String sid) {
+        Session s = sessions.get(sid);
+        if (s == null) return -1L;
+        long last = s.segments != null ? Math.max(s.smallMs, s.segments.lastBytesMs()) : s.film != null ? s.film.lastBytesMs() : s.startedMs;
+        return System.currentTimeMillis() - Math.max(last, s.startedMs);
     }
 
     /** The viewer points at this moment on the timeline. */
@@ -121,17 +337,18 @@ final class StreamProxy {
 
     /** Registers a stream and returns the loopback URL mpv should open. */
     String register(String url, Map<String, String> headers, boolean hls, boolean dash) {
-        byte[] raw = new byte[12];
-        RNG.nextBytes(raw);
-        String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
-        Map<String, String> h = new LinkedHashMap<>();
-        if (headers != null) {
-            for (Map.Entry<String, String> e : headers.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null && !e.getValue().isEmpty()) h.put(e.getKey(), e.getValue());
-            }
-        }
+        return register(url, headers, hls, dash, 0);
+    }
+
+    String register(String url, Map<String, String> headers, boolean hls, boolean dash, double resumeSec) {
         boolean playlist = hls || dash;
-        Session s = new Session(sid, url, h, playlist);
+        Session s = hls ? takePrepared(url) : null;
+        if (s == null) {
+            s = newSession(url, headers, playlist);
+            if (hls) openAhead(s, resumeSec);
+        }
+        s.startedMs = System.currentTimeMillis();
+        String sid = s.id;
         sessions.put(sid, s);
         String base = "http://127.0.0.1:" + DesktopMain.port;
         if (playlist) {
@@ -384,6 +601,7 @@ final class StreamProxy {
             // mpv asks for "bytes=0-" on every open; that is a whole-resource read (playlists must be rewritten).
             if (range != null && (parsedRange == null || (parsedRange[0] == 0L && parsedRange[1] < 0L))) range = null;
             boolean head = "HEAD".equalsIgnoreCase(ex.getRequestMethod());
+            if (range == null && !head && serveSmall(ex, s, target)) return;
             if (range == null && !head && s.segments != null && s.segments.knows(target) && serveSegment(ex, s, target)) return;
             HttpURLConnection conn = open(target, s.headers, range);
             int code = conn.getResponseCode();

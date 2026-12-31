@@ -6,6 +6,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -139,8 +140,17 @@ final class DesktopController {
         providerHealth.loadRemembered(progress.getString("rememberedBackends", ""));
         providerHealth.loadManualAudio(progress.getString("manualAudioOverrides", ""));
         ParallelRangeFetcher.loadHostSpeeds(progress.getString("hostConnMbps", ""));
-        BackendResolver.prewarmer = (top, identity) -> {
-            if (!top.hls && !top.dash) proxy.prepare(top.url, top.headers, savedSeconds(identity.progressKey()));
+        BackendResolver.prewarmer = new BackendResolver.Prewarmer() {
+            @Override public void prewarm(StreamSniffer.StreamInfo top, MediaIdentity identity) {
+                double at = savedSeconds(identity.progressKey());
+                if (top.hls) proxy.prepareHls(top.url, top.headers, at);
+                else if (!top.dash) proxy.prepare(top.url, top.headers, at);
+            }
+
+            @Override public int readiness(StreamSniffer.StreamInfo s, MediaIdentity identity) {
+                return s.dash ? 0 : !s.hls && proxy.refused(s.url) ? -1 : proxy.openable(s.url, s.hls, savedSeconds(identity.progressKey())) ? 2
+                    : proxy.preparing(s.url, s.hls) ? 1 : 0;
+            }
         };
         BackendResolver.providerListener = (name, result, reason, streams, ms, prefetch) ->
             DesktopMain.activity("provider", null, "provider", name, "result", result, "reason", reason,
@@ -926,6 +936,7 @@ final class DesktopController {
             return;
         }
 
+        BackendResolver.readyFirst(queue, outcome.identity);
         sniffedStreams.clear();
         sniffedStreams.addAll(queue);
         sniffedSubs.clear();
@@ -1198,6 +1209,7 @@ final class DesktopController {
             }
             activeStreamIndex = index;
             StreamSniffer.StreamInfo chosen = sniffedStreams.get(index);
+            pickedByViewer = activeAttemptId + chosen.url;
             if (!chosen.siteName.isEmpty()) currentSiteName = chosen.siteName;
             if (!chosen.pageUrl.isEmpty()) currentSiteUrl = chosen.pageUrl;
             currentAudioEvidence = chosen.audioEvidence(preferredLanguage, currentOriginalLanguage);
@@ -1334,6 +1346,8 @@ final class DesktopController {
     /** Called by MpvPlayer after first frame + 5s advancing playback: safe to remember winning backend. */
     void onPlaybackHealthy(MpvPlayer source) {
         if (source != nativePlayer || currentIdentity == null) return;
+        proxy.dropPrepared(); // the ones that were not needed
+        runnersUp.clear();
         if (activeStreamIndex >= 0 && activeStreamIndex < sniffedStreams.size()) {
             StreamSniffer.StreamInfo winner = sniffedStreams.get(activeStreamIndex);
             if (!winner.providerId.isEmpty() && winner.seekable) {
@@ -1627,6 +1641,80 @@ final class DesktopController {
         return -1;
     }
 
+    /** Streams made ready while a slow server still opens the film, and those that already lost to another. */
+    private final List<StreamSniffer.StreamInfo> runnersUp = new ArrayList<>();
+    private final Set<String> slowToOpen = new HashSet<>();
+    private long racedAttempt = -1L;
+    private String pickedByViewer = ""; // stays, however slow
+
+    /**
+     * The film is not open after a moment. Gets the next servers ready beside it and plays the first that is.
+     * True when it moved to another one.
+     */
+    boolean slowOpening(MpvPlayer source, long ms, long silentMs) {
+        if (source != nativePlayer || !sniffedNativeActive || activeStreamIndex < 0 || activeStreamIndex >= sniffedStreams.size()) return false;
+        if (racedAttempt != activeAttemptId) {
+            racedAttempt = activeAttemptId;
+            runnersUp.clear();
+            slowToOpen.clear();
+        }
+        StreamSniffer.StreamInfo playing = sniffedStreams.get(activeStreamIndex);
+        if (pickedByViewer.equals(activeAttemptId + playing.url)) return false;
+        double at = currentResumeMs / 1000.0;
+        // A server that is sending gets a little longer alone, so that a slow line is not shared for nothing.
+        int most = ms >= 3500L ? 2 : ms >= 3000L || silentMs > 600L || proxy.refused(playing.url) ? 1 : 0;
+        if (runnersUp.size() < most) {
+            StreamSniffer.StreamInfo next = nextRunnerUp(playing);
+            if (next != null) {
+                runnersUp.add(next);
+                if (next.hls) proxy.prepareHls(next.url, next.headers, at);
+                else proxy.prepare(next.url, next.headers, at);
+            }
+        }
+        boolean nearlyOpen = ms < 4000L && proxy.openable(source.streamSession(), at);
+        for (StreamSniffer.StreamInfo next : runnersUp) {
+            int to = sniffedStreams.indexOf(next);
+            // The better picture is worth a few seconds more, unless nothing comes at all.
+            if (nearlyOpen || to < 0 || ms < 5000L && silentMs < 2500L && !proxy.refused(playing.url) && next.effectiveHeight() < playing.effectiveHeight()) continue;
+            if (!proxy.openable(next.url, next.hls, at)) continue;
+            long pos = source.currentPositionMs();
+            if (source.hasRenderedFirstFrame() && pos > currentResumeMs) currentResumeMs = pos;
+            DesktopMain.log("Slow to open: " + StreamBackend.safeHost(playing.url) + " after " + ms + "ms -> "
+                + StreamBackend.safeHost(next.url) + " (" + next.displayBadge(preferredLanguage) + ")");
+            DesktopMain.activity("slow_open", null, "server", playing.siteName, "host", StreamBackend.safeHost(playing.url), "ms", ms);
+            runnersUp.remove(next);
+            slowToOpen.add(playing.url);
+            // They change places: when this one fails too, the slow one can still have its turn.
+            sniffedStreams.set(activeStreamIndex, next);
+            sniffedStreams.set(to, playing);
+            if (!next.siteName.isEmpty()) currentSiteName = next.siteName;
+            if (!next.pageUrl.isEmpty()) currentSiteUrl = next.pageUrl;
+            teardownNativeOnly();
+            startNativeFromSniffed(next);
+            return true;
+        }
+        return false;
+    }
+
+    private StreamSniffer.StreamInfo nextRunnerUp(StreamSniffer.StreamInfo playing) {
+        StreamSniffer.AudioEvidence sound = playing.audioEvidence(preferredLanguage, currentOriginalLanguage);
+        for (StreamSniffer.StreamInfo s : sniffedStreams) {
+            if (s == playing || providerHealth.isUrlDead(s.url) || s.dash || !s.hls && !(s.seekable && TurboCache.supports(s.url)) || slowToOpen.contains(s.url) || runnersUp.contains(s)) continue;
+            if (!isAudioCompatibleForFailover(s) || s.muffledAudio(preferredLanguage, currentOriginalLanguage)
+                || s.audioEvidence(preferredLanguage, currentOriginalLanguage).compareTo(sound) > 0
+                || deviceFailed4kDecode && s.is4K()) continue;
+            String host = StreamBackend.safeHost(s.url);
+            boolean known = host.equals(StreamBackend.safeHost(playing.url));
+            for (StreamSniffer.StreamInfo r : runnersUp) known |= host.equals(StreamBackend.safeHost(r.url));
+            if (!known) return s;
+        }
+        return null;
+    }
+
+    boolean hasAnotherStream(MpvPlayer source) {
+        return source == nativePlayer && sniffedNativeActive && findNextCompatibleStreamIndex(activeStreamIndex + 1) >= 0;
+    }
+
     /**
      * This copy is not downloading fast enough. Moves to a lighter one that sounds as good. With mayStay, returns
      * false when there is none, and the player keeps this copy and loads further ahead.
@@ -1723,7 +1811,13 @@ final class DesktopController {
     }
 
     private void failoverToNextCompatibleOrDialog() {
-        int nextIdx = findNextCompatibleStreamIndex(activeStreamIndex + 1);
+        StreamSniffer.StreamInfo onItsWay = racedAttempt == activeAttemptId && !runnersUp.isEmpty() ? runnersUp.remove(0) : null;
+        int at = onItsWay == null || providerHealth.isUrlDead(onItsWay.url) ? -1 : sniffedStreams.indexOf(onItsWay);
+        if (at > activeStreamIndex + 1) { // the ones between keep their turn
+            sniffedStreams.remove(at);
+            sniffedStreams.add(activeStreamIndex + 1, onItsWay);
+        }
+        int nextIdx = at > activeStreamIndex ? activeStreamIndex + 1 : findNextCompatibleStreamIndex(activeStreamIndex + 1);
         if (nextIdx >= 0) {
             StreamSniffer.StreamInfo next = sniffedStreams.get(nextIdx);
             DesktopMain.log("Auto-recovering from stream #" + activeStreamIndex + " -> #" + nextIdx

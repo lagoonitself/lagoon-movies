@@ -235,8 +235,89 @@ public class RankingChecks {
         }
     }
 
+    /** The film's page looks for the best copy; Play takes what it found instead of searching again. */
+    private static void checkStartFromPage() throws Exception {
+        var first = new AtomicReference<>(stream("first",1080,true,"Telugu"));
+        var better = new AtomicReference<>(stream("better",2160,true,"Telugu"));
+        // Pressed after the time a better match gets, while a slow server is still asked: starts at once.
+        var resolver = new BackendResolver(List.of(provider("first",false,1,5,first),provider("better",true,1,700,better)),
+            new ProviderHealth(),null,40,20,100,3000);
+        resolver.prefetch(MOVIE);
+        Thread.sleep(300);
+        long at = System.currentTimeMillis();
+        assert resolve(resolver).streams.get(0) == first.get();
+        assert System.currentTimeMillis() - at < 90 : "Play waited again for something better";
+        // Left alone, the page goes on until the better one is there.
+        resolver = new BackendResolver(List.of(provider("first",false,1,5,first),provider("better",true,1,400,better)),
+            new ProviderHealth(),null,40,20,100,3000);
+        resolver.prefetch(MOVIE);
+        Thread.sleep(800);
+        assert resolve(resolver).streams.get(0) == better.get() : "The page stopped at the first match";
+        // Pressed before anything was found: the usual search with its usual patience.
+        resolver = new BackendResolver(List.of(provider("first",false,1,200,first),provider("better",true,1,260,better)),
+            new ProviderHealth(),null,40,20,150,3000);
+        resolver.prefetch(MOVIE);
+        Thread.sleep(50);
+        assert resolve(resolver).streams.get(0) == better.get();
+        // Every server answered and nothing better exists: no second search, however long the viewer reads.
+        var asked = new java.util.concurrent.atomic.AtomicInteger();
+        var counted = provider("first",false,1,5,first);
+        resolver = new BackendResolver(List.of(new StreamBackend.Provider() {
+            public StreamBackend.Spec spec() { return counted.spec(); }
+            public StreamBackend.FetchResult resolve(MediaIdentity m, ProviderHealth h, ExecutorService pool) {
+                asked.incrementAndGet();
+                return counted.resolve(m, h, pool);
+            }
+        }),new ProviderHealth(),null,40,20,100,3000);
+        resolver.prefetch(MOVIE);
+        Thread.sleep(200);
+        assert resolve(resolver).streams.get(0) == first.get() && asked.get() == 1;
+
+        // The highest ranked copy is on a server that is slowed down for today: the next one starts, without waiting for the rest.
+        setPixeldrainSpeedCap(1024 * 1024);
+        try {
+            var slowed = new StreamInfo("https://pixeldrain.com/api/file/x", null, 3840, 2160, 0, false, List.of("Telugu"),
+                List.of(), "x", "", false, false, "x", "", 20_000_000_000L, true, true);
+            resolver = new BackendResolver(List.of(provider("slowed",true,1,5,new AtomicReference<>(slowed)),
+                provider("first",false,1,20,first),provider("late",false,1,1500,first)),new ProviderHealth(),null,40,20,100,3000);
+            at = System.currentTimeMillis();
+            var chosen = resolve(resolver);
+            assert chosen.playbackQueue().get(0) == first.get();
+            assert System.currentTimeMillis() - at < 1000 : "Waited for every server";
+        } finally {
+            setPixeldrainSpeedCap(0);
+        }
+
+        // Of equally good copies the one that is ready plays. A better one is never passed over for it.
+        var hd = stream("a",1080,true,"Telugu");
+        var hdReady = stream("b",1080,true,"Telugu");
+        var uhd = stream("c",2160,true,"Telugu");
+        var opened = new CopyOnWriteArrayList<StreamInfo>();
+        BackendResolver.prewarmer = new BackendResolver.Prewarmer() {
+            public void prewarm(StreamInfo top, MediaIdentity id) { opened.add(top); }
+            public int readiness(StreamInfo s, MediaIdentity id) { return s == hdReady ? 2 : 0; }
+        };
+        try {
+            var queue = new ArrayList<>(List.of(hd,hdReady));
+            BackendResolver.readyFirst(queue, MOVIE);
+            assert queue.equals(List.of(hdReady,hd));
+            queue = new ArrayList<>(List.of(uhd,hdReady));
+            BackendResolver.readyFirst(queue, MOVIE);
+            assert queue.equals(List.of(uhd,hdReady)) : "Quality was given up for a quick start";
+            // The best match opens while the search still runs, a second copy just as good does not.
+            resolver = new BackendResolver(List.of(provider("one",false,1,5,new AtomicReference<>(hd)),
+                provider("two",false,1,60,new AtomicReference<>(hdReady)),provider("three",true,1,120,new AtomicReference<>(uhd))),
+                new ProviderHealth(),null,40,20,400,3000);
+            assert resolve(resolver).streams.get(0) == uhd;
+            assert opened.equals(List.of(hd,uhd)) : opened.size();
+        } finally {
+            BackendResolver.prewarmer = null;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         checkTemporaryFailures();
+        checkStartFromPage();
         checkPlaybackRequirements();
         var hd = stream("hd",1080,false,"Telugu");
         var best = stream("best",2160,true,"Telugu","Tamil");

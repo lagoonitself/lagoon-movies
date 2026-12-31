@@ -139,6 +139,14 @@ final class TurboCache {
         }
     }
 
+    /** Whether the server turned this address down for good: expired, forbidden or gone. */
+    boolean refused(String url) {
+        synchronized (entries) {
+            Entry e = entries.get(url);
+            return e != null && e.error != null && String.valueOf(e.error.getMessage()).matches("HTTP (401|403|404|410)");
+        }
+    }
+
     /** Frees one film's memory. */
     void drop(String url) {
         TurboFile file;
@@ -159,6 +167,8 @@ final class TurboCache {
                 if (f == null) return;
                 if (resumeSec > 1) f.expectResume();
                 for (int i = 0; i < 80 && f.index == null && !f.indexed && !f.isClosed(); i++) Thread.sleep(50L);
+                // Players read everything up to the first picture before they go anywhere. Cover art and fonts can make that long.
+                if (f.index != null) f.hintRange(0L, Math.min(f.index.offsetFor(0) + 256 * 1024, 8L * 1024 * 1024));
                 f.hintTime(resumeSec);
             } catch (IOException | InterruptedException ignored) {}
         });

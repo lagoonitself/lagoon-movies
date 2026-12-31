@@ -9,17 +9,50 @@ publish a release or change `update.json` without the owner's yes:** that reache
 
 | App | State |
 |---|---|
-| TV | New engine in. Installed on the owner's Sony TV and measured there. |
+| TV | New engine in. The fast start (below) ran on a TV emulator only: **the owner's TV still has the build before it, in which HLS films can fail** (see "Learned the hard way"). |
 | Phone | Same engine and player code as the TV. Measured on a phone emulator. **Never tried on a real phone.** |
 | Computer | New engine, installed on the owner's laptop. |
 
 ## Next steps, in order
 
-1. Ask the owner for the go-ahead before a release.
-2. Phone: nobody has used the new version on a real phone. The owner has none. The emulator cannot show H.265 decoding, battery use or
+1. TV: install the current build on the owner's TV, then measure starts and a long HLS film there.
+2. Ask the owner for the go-ahead before a release.
+3. Phone: nobody has used the new version on a real phone. The owner has none. The emulator cannot show H.265 decoding, battery use or
    mobile data.
-3. TV and phone: HLS and DASH films still load the old way. `SegmentCache.java` exists only on the computer.
-4. Mac and Windows: the code is portable Java and Lua, but nobody has run the new engine there.
+4. TV and phone: HLS and DASH films still load the old way. `SegmentCache.java` and the race between servers exist only on the
+   computer.
+5. Mac and Windows: the code is portable Java and Lua, but nobody has run the new engine there.
+
+## Film start (2027-01-01, after the skip work)
+
+From pressing Play to the picture, after two seconds on the film's page. Ten films, real servers, computer app:
+
+| | Before | Now |
+|---|---|---|
+| Middle film | 2.8 s | 0.9 s |
+| Films in 1 s or less | 0 of 10 | 8 of 10 |
+| Slowest film | 7.2 s (12.9 to 21.8 s in earlier runs) | 6.4 s |
+| Spinner gone, middle film | 3.9 s | 0.9 s |
+
+The slowest is a 12.8 GB file on archive.org: 4 s until the servers that have it answer, then 2.5 s to open. With seven seconds on
+its page it starts in 1.5 s. Phone emulator, two films: 1.4 to 5.5 s, before 4.1 to 16 s. TV emulator, different films: 0.9 and
+3.0 s, before 4.8 and 7.8 s. A skip takes as long as before.
+
+What did it:
+
+- **The film's page finishes the search** (`BackendResolver`, silent prefetch) and Play takes the result. Before, Play threw a
+  finished result without 4K away and searched again, which always cost 0.65 s, and everything after 15 s on the page.
+- **The best match is opened while the search still runs** (`warm`). Of equally good copies the ready one plays (`readyFirst`).
+  Quality and language are never given up for that. Refused links (401, 403, 404, 410) drop out before Play is pressed.
+- **HLS on the computer: all playlists and first segments at once** (`StreamProxy.openAhead`, `HlsMaster`). ffmpeg asks for about
+  forty small files one after another, 3 to 8 s.
+- **A race between servers on the computer** (`DesktopController.slowOpening`). Not open after 1.5 s: the next server is made ready
+  beside it and the first that is ready plays. A lower picture quality has to wait until 5 s. A source the viewer picked stays.
+- **Subtitles are added after the first picture, and `async`.** mpv handles one client's commands in order, so slow subtitle
+  downloads held back the message that takes the spinner away, for up to 5 s.
+
+Measure with `node tests/bench/start.cjs APP_DIR[,OTHER_APP_DIR] FILMS.json [seconds on the page]`. It uses an invisible screen
+(sway). `SERVERS=1` prints how long each search server took.
 
 ## Results on the TV
 
@@ -87,6 +120,13 @@ by about half a second, so compare averages.
 
 ## Learned the hard way
 
+- **On Android only the film itself may go through `Films`.** It has room for one. For a while every HLS segment went in as a film of
+  its own, sound and picture threw each other out, and playback failed with "Closed". `ParallelRangeDataSource.Factory` now gets the
+  one address that is allowed, null for playlists.
+- **The desktop engine has 384 MB for everything.** Without room on the disk, three films of 192 MB each and 256 MB of segments
+  killed it. And G1 stores a 1 MB array in two 1 MB regions, so keep `-XX:G1HeapRegionSize=4m` in `electron/engine.js`.
+- **`time-pos` stands at 0 while a film whose time starts below zero already plays.** Measure with `audio-pts`.
+
 - **Cutting a connection costs over a second** (new handshake), and busy servers refuse new ones. Keep some ready, let short
   pieces finish, connect first and choose the piece after.
 - **Use only the video track's cues.** Those of audio and subtitles are megabytes away, so prefetching hits the wrong place.
@@ -121,6 +161,8 @@ by about half a second, so compare averages.
 - Private details (the owner's TV, paths) are in `HANDOFF.private.md`, which git ignores.
 
 ## Build and test
+
+HLS opening: `tests/StartChecks.java`, run like `ProxyChecks`.
 
 Commands are in `AGENTS.md`. In addition:
 

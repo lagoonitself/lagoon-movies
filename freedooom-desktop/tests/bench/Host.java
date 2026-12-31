@@ -18,6 +18,7 @@ class Host {
       case "ready": System.out.println("ready "+proxy.getClass().getDeclaredMethod("ready",String.class,double.class).invoke(proxy,sid,Double.parseDouble(p[1]))); System.out.flush(); break;
       case "duration": proxy.getClass().getDeclaredMethod("setDuration",String.class,double.class).invoke(proxy,sid,Double.parseDouble(p[1])); break;
       case "prepare": proxy.getClass().getDeclaredMethod("prepare",String.class,Map.class,double.class).invoke(proxy,a[0],Map.of(),Double.parseDouble(p[1])); break;
+      case "opened": proxy.getClass().getDeclaredMethod("opened",String.class).invoke(proxy,sid); break;
       case "stats": var s=proxy.session(sid); String x="mbps "+Math.round(s.lastMbps)+" conns "+s.lastWorkers; try{ var f=s.getClass().getDeclaredField("film").get(s); if(f!=null){ x+=" ahead "+Math.round((double)f.getClass().getDeclaredMethod("aheadSeconds").invoke(f))+"s now "+Math.round((double)f.getClass().getDeclaredMethod("throughputMbps").invoke(f))+" Mbps got "+((long)f.getClass().getDeclaredMethod("downloadedBytes").invoke(f)>>20)+"MB"; } }catch(NoSuchFieldException e){} System.out.println(x); System.out.flush(); break;
       case "quit": try{proxy.getClass().getDeclaredMethod("close").invoke(proxy);}catch(NoSuchMethodException e){} System.exit(0);
     } }catch(Exception e){System.out.println("err "+e);} }

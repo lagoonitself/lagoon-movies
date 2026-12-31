@@ -152,15 +152,16 @@ class Player extends EventEmitter {
     OBSERVED.forEach((name, i) => this._send(['observe_property', i + 1, name]))
   }
 
-  _send(command) {
+  /** {@code async}: mpv answers the next messages while this one is still running. */
+  _send(command, async = false) {
     if (!this.sock || this.sock.destroyed) return Promise.resolve({ error: 'no ipc' })
     const id = ++this.reqId
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) resolve({ error: 'timeout' })
-      }, 5000)
+      }, async ? 60000 : 5000)
       this.pending.set(id, { resolve, timer })
-      this.sock.write(JSON.stringify({ command, request_id: id }) + '\n')
+      this.sock.write(JSON.stringify({ command, request_id: id, async }) + '\n')
     })
   }
 
@@ -189,13 +190,13 @@ class Player extends EventEmitter {
       case 'file-loaded':
         if (!this.active) break
         this.loaded = true
-        this._addSubs()
         this._tick(true)
         break
       case 'playback-restart':
         if (this.active && this.loaded && !this.rendered) {
           this.rendered = true
           this._tick(false)
+          this._addSubs() // after the picture: they download from slow servers
         }
         break
       case 'end-file':
@@ -255,7 +256,8 @@ class Player extends EventEmitter {
     this.starting = null
     if (pending.state) this.osc(s, pending.state)
     if (pending.notice) this.notice(s, ...pending.notice)
-    const opts = { start: String(Math.max(0, ev.start || 0)), pause: 'no' }
+    const opts = { pause: 'no' }
+    if (ev.start > 0) opts.start = String(ev.start) // zero would be one more seek
     const res = await this._send(['loadfile', ev.url, 'replace', -1, opts])
     if (this.session !== s) return
     if (res && res.data && typeof res.data.playlist_entry_id === 'number') this.entryId = res.data.playlist_entry_id
@@ -273,7 +275,7 @@ class Player extends EventEmitter {
     if (!subs.length) return
     await Promise.all(subs.map(sub =>
       this.session === s
-        ? this._send(['sub-add', sub.url, 'auto', sub.title || sub.lang || 'Subtitles', sub.lang || ''])
+        ? this._send(['sub-add', sub.url, 'auto', sub.title || sub.lang || 'Subtitles', sub.lang || ''], true)
         : Promise.resolve()
     ))
   }

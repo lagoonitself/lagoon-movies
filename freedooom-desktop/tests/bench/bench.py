@@ -50,7 +50,7 @@ def inside(work,which,name,hover):
             while b"\n" in b:
                 l,b=b.split(b"\n",1); m=json.loads(l)
                 if m.get("name")=="time-pos" and m.get("data") is not None: v["pos"]=m["data"]
-                if m.get("name")=="duration" and m.get("data") and new: say(f"duration {m['data']}")
+                if m.get("name")=="duration" and m.get("data") and new: say(f"duration {m['data']}"); say("opened")
                 if m.get("event")=="playback-restart": q.put(time.time())
     cmd=lambda *a:s.sendall(json.dumps({"command":list(a)}).encode()+b"\n")
     threading.Thread(target=rd,daemon=True).start(); cmd("observe_property",2,"time-pos"); cmd("observe_property",3,"duration")
