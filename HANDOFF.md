@@ -4,8 +4,12 @@ Read this first if you continue the "no switching, no lag, fast skipping" work.
 
 **Goal (from the owner):** fast start, instant skipping, no pauses, on every server, on the computer, the TV and the phone.
 
-**State:** on `main` since 2027-01-01, not released: 2.8.1 is still the public version and lacks this work. **Do not
-publish a release or change `update.json` without the owner's yes:** that reaches every user.
+**State:** released to everyone as 2.9.0 on 2027-01-01. **Do not publish another release or change `update.json` without the
+owner's yes:** that reaches every user.
+
+Checked before the release: the installers on GitHub's Mac and Windows machines (Windows also as an update over 2.8.1), the Linux
+package, and the TV and phone apps on emulators. The Mac player crashes on GitHub's virtual graphics card, and 2.8.1 does the same
+there, so on a Mac only the engine, skips and sound were checked, not the picture.
 
 | App | State |
 |---|---|
@@ -15,13 +19,13 @@ publish a release or change `update.json` without the owner's yes:** that reache
 
 ## Next steps, in order
 
-1. TV: install the current build on the owner's TV, then measure starts and a long HLS film there.
-2. Ask the owner for the go-ahead before a release.
+1. TV: update the owner's TV to 2.9.0, then measure starts and a long HLS film there.
+2. Look at `scripts/logs.sh problems` for trouble with 2.9.0.
 3. Phone: nobody has used the new version on a real phone. The owner has none. The emulator cannot show H.265 decoding, battery use or
    mobile data.
 4. TV and phone: HLS and DASH films still load the old way. `SegmentCache.java` and the race between servers exist only on the
    computer.
-5. Mac and Windows: the code is portable Java and Lua, but nobody has run the new engine there.
+5. Mac: nobody has watched a film with the new engine on a real Mac. Windows: only on GitHub's machine.
 
 ## Film start (2027-01-01, after the skip work)
 
