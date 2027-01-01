@@ -213,12 +213,13 @@ final class TurboCache {
         for (TurboFile f : old) f.close();
     }
 
+    /** The app ends. */
     void close() {
         List<TurboFile> all = new ArrayList<>();
         synchronized (entries) {
             for (Entry e : entries.values()) if (e.file != null) all.add(e.file);
             entries.clear();
         }
-        for (TurboFile f : all) f.close();
+        for (TurboFile f : all) f.closeNow();
     }
 }

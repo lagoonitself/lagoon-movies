@@ -242,6 +242,8 @@ public final class TurboChecks {
             long ms = (System.nanoTime() - t) / 1_000_000; // one trip to this server takes 300
             assert ms < 250 : "A hinted skip took " + ms + " ms";
             c.close();
+            String[] left = dir.list();
+            assert left.length == 0 : "Film files stay on the disk after closing: " + left.length;
         }
     }
 

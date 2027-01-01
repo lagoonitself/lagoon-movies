@@ -1413,4 +1413,10 @@ final class TurboFile implements Closeable {
             store.close();
         });
     }
+
+    /** For when the app ends, where nothing runs later. Windows cannot delete a file that is still open. */
+    void closeNow() {
+        close();
+        store.close();
+    }
 }
